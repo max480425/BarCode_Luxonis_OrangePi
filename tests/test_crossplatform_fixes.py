@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication
 from src.barcode_engine import DetectionResult
 from src.camera_stream import CameraDeviceInfo, CameraWorker
 from src.gui.main_window import MainWindow
+from src.network_utils import resolve_novnc_host_with_wait, select_novnc_bind_host, wait_until_bindable
 from src.storage_manager import StorageManager
 
 
@@ -223,10 +224,70 @@ def test_opc_ua_host_configuration_and_env_override():
     print("[OK] MainWindow poprawnie przekazuje opc_ua_host (domyślnie 192.168.4.25) i respektuje OPC_UA_HOST.")
 
 
+def test_novnc_host_isolation_selection():
+    # 1. Jawny adres 0.0.0.0 lub pusty -> nasłuch na wszystkich interfejsach
+    assert select_novnc_bind_host("0.0.0.0", exclude_hosts=["192.168.4.25"]) is None
+    assert select_novnc_bind_host("", exclude_hosts=["192.168.4.25"]) is None
+    assert resolve_novnc_host_with_wait("0.0.0.0", exclude_hosts=["192.168.4.25"]) == ""
+
+    # 2. Jawny adres pierwszego portu
+    assert select_novnc_bind_host("192.168.1.50", exclude_hosts=["192.168.4.25"]) == "192.168.1.50"
+
+    # 3. Tryb auto na Orange Pi: omija lo, docker0 i port OPC UA (192.168.4.25), wybiera 1. port przewodowy
+    # nawet jeśli Wi-Fi ma trasę domyślną
+    addrs = [
+        ("lo", "127.0.0.1"),
+        ("docker0", "172.17.0.1"),
+        ("enP3p49s0", "192.168.4.25"),
+        ("enP4p65s0", "192.168.50.10"),
+        ("wlan0", "192.168.0.88"),
+    ]
+    chosen = select_novnc_bind_host(
+        "auto",
+        exclude_hosts=["192.168.4.25"],
+        iface_addrs=addrs,
+        default_route_metrics={"wlan0": 600},
+        operstates={"enP4p65s0": "up", "enP3p49s0": "up", "wlan0": "up"},
+    )
+    assert chosen == "192.168.50.10", f"Oczekiwano IP pierwszego portu Ethernet, wybrano: {chosen}"
+
+    # 3b. wait_until_bindable: 127.0.0.1 działa od razu, brakujący adres zwraca False po limicie, zajęty port zwraca False od razu
+    import socket as _sock
+    assert wait_until_bindable("127.0.0.1", 5909, poll_interval_s=0.05, max_wait_s=0.5) is True
+    assert wait_until_bindable("192.0.2.25", 5909, poll_interval_s=0.05, max_wait_s=0.15) is False
+
+    occupied = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+    try:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        occ_port = occupied.getsockname()[1]
+        t0 = time.monotonic()
+        assert wait_until_bindable("127.0.0.1", occ_port, poll_interval_s=0.5, max_wait_s=2.0) is False
+        assert time.monotonic() - t0 < 0.5, "Zajęty port (EADDRINUSE) powinien zwrócić False natychmiast"
+    finally:
+        occupied.close()
+
+    # 4. Gdy w systemie jest wyłącznie port OPC UA (192.168.4.25), tryb auto nie może wystawić noVNC na 192.168.4.25
+    only_opc = [("lo", "127.0.0.1"), ("eth1", "192.168.4.25")]
+    assert select_novnc_bind_host(
+        "auto",
+        exclude_hosts=["192.168.4.25"],
+        iface_addrs=only_opc,
+        default_route_metrics={},
+        operstates={"eth1": "up"},
+    ) is None
+
+    with patch("src.network_utils.select_novnc_bind_host", return_value=None):
+        assert resolve_novnc_host_with_wait("auto", exclude_hosts=["192.168.4.25"], wait_seconds=0.0) == "127.0.0.1"
+
+    print("[OK] Wybór adresu noVNC poprawnie omija drugi port OPC UA (192.168.4.25).")
+
+
 if __name__ == "__main__":
     test_storage_manager_nested_config_path()
     test_mainwindow_snapshot_and_scan_finished_fixes()
     test_camera_resolution_migration_from_windows_config()
     test_linux_v4l2_exposure_calculation()
     test_opc_ua_host_configuration_and_env_override()
+    test_novnc_host_isolation_selection()
     print("\n=== WSZYSTKIE TESTY NAPRAW I PRZENOŚNOŚCI ZAKOŃCZONE SUKCESEM! ===")

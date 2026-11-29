@@ -25,7 +25,7 @@ Sprawdź szczególnie:
 *(Uwaga: Docker Desktop na Windows nie przekazuje bezpośrednio kamer USB do kontenera bez dodatkowego `usbipd`, ale pozwala sprawdzić sam interfejs noVNC i serwer OPC UA).*
 ```powershell
 docker build -t barcode-verifier .
-docker run --rm -p 4840:4840 -p 6080:6080 -e GUI_MODE=novnc -e OPC_UA_HOST=0.0.0.0 barcode-verifier
+docker run --rm -p 4840:4840 -p 6080:6080 -e GUI_MODE=novnc -e OPC_UA_HOST=0.0.0.0 -e NOVNC_HOST=0.0.0.0 -e VNC_LISTEN=127.0.0.1 barcode-verifier
 ```
 Po uruchomieniu otwórz w przeglądarce:
 `http://localhost:6080/vnc.html?autoconnect=true&resize=scale`
@@ -54,16 +54,31 @@ Po uruchomieniu otwórz w przeglądarce:
 
 ## 3. Korzystanie z aplikacji na Orange Pi 5
 
-* **Zdalny podgląd GUI w przeglądarce (noVNC):**
-  ```text
-  http://<IP_ORANGE_PI>:6080/vnc.html?autoconnect=true&resize=scale
-  ```
-  *(Opcjonalnie: ustaw `VNC_PASSWORD=twojehaslo` w `docker-compose.yml`, aby zabezpieczyć dostęp hasłem).*
+* **Zdalny podgląd GUI (noVNC oraz VNC — pierwszy port Ethernet `192.168.50.10`):**
+  * Przeglądarka (**noVNC**):
+    ```text
+    http://192.168.50.10:6080/vnc.html?autoconnect=true&resize=scale
+    ```
+  * Klient **VNC** (np. VNC Viewer / TigerVNC):
+    ```text
+    192.168.50.10:5900
+    ```
+  *(W `docker-compose.yml` ustawiono `NOVNC_HOST=192.168.50.10` i `VNC_LISTEN=192.168.50.10` — zarówno noVNC (`6080`), jak i VNC (`5900`) są dostępne na pierwszym porcie `192.168.50.10`, a całkowicie wyłączone na drugim porcie `192.168.4.25`. Opcjonalnie ustaw `VNC_PASSWORD=twojehaslo` w `docker-compose.yml`).*
 * **Połączenie z Ignition 8.3 (OPC UA — drugi port Ethernet na Orange Pi 5):**
   ```text
   opc.tcp://192.168.4.25:4840/barcode/server
   ```
   *(Adres interfejsu sieciowego można zmienić w `docker-compose.yml` przez `OPC_UA_HOST` / `OPC_UA_PORT` lub w `data/config.json` przez `opc_ua_host` / `opc_ua_port`. Gdy drugi port Ethernet nie jest jeszcze aktywny w trakcie startu systemu, serwer automatycznie oczekuje na pojawienie się adresu `192.168.4.25` i uruchamia endpoint zaraz po podniesieniu interfejsu).*
+* **Pełna izolacja usług systemowych Ubuntu (np. SSH) na porcie `192.168.4.25` (opcjonalnie na hoście Orange Pi):**
+  Kontener wystawia na `192.168.4.25` wyłącznie OPC UA (`4840`), ale sam system operacyjny może nadal nasłuchiwać np. SSH (`22`) na wszystkich interfejsach. Aby wpuścić na `192.168.4.25` wyłącznie ruch OPC UA (przy zachowaniu dostępu do SSH, VNC i noVNC na `192.168.50.10`):
+  ```bash
+  sudo ufw allow 22/tcp
+  sudo ufw allow proto tcp to 192.168.50.10 port 5900
+  sudo ufw allow proto tcp to 192.168.50.10 port 6080
+  sudo ufw insert 1 allow proto tcp to 192.168.4.25 port 4840
+  sudo ufw insert 2 deny to 192.168.4.25
+  sudo ufw enable
+  ```
 * **Trwałość danych:**
   * Konfiguracja aplikacji zapisuje się w `./data/config.json` na hoście.
   * Zrzuty PNG zapisują się w `./captures/` na hoście.

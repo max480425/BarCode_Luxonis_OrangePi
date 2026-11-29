@@ -37,7 +37,12 @@ services:
       - GUI_MODE=novnc
       - NOVNC_RES=1600x960x24
       - NOVNC_PORT=6080
+      # Pierwszy port Ethernet na Orange Pi 5 (adres wyłącznie dla noVNC :6080 i VNC :5900;
+      # drugi port 192.168.4.25 pozostaje wyłącznie dla OPC UA).
+      # Możesz też wpisać 'auto' lub '0.0.0.0' (np. do testów w Docker Desktop na Windows).
+      - NOVNC_HOST=192.168.50.10
       - VNC_PORT=5900
+      - VNC_LISTEN=192.168.50.10
       - VNC_PASSWORD=
       - START_MAXIMIZED=1
       - CAPTURES_DIR=/app/captures
