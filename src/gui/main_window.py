@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from typing import List, Optional, Tuple
 import numpy as np
@@ -126,18 +127,35 @@ class MainWindow(QMainWindow):
 
         # Inicjalizacja i uruchomienie serwera OPC UA (Ignition 8.3)
         self.opc_enabled = bool(self.config.get("opc_ua_enabled", True))
-        self.opc_port = int(self.config.get("opc_ua_port", 4840))
+        env_opc_host = os.environ.get("OPC_UA_HOST", "").strip()
+        env_opc_port = os.environ.get("OPC_UA_PORT", "").strip()
+        env_opc_path = os.environ.get("OPC_UA_ENDPOINT_PATH", "").strip()
+
+        raw_opc_host = env_opc_host or self.config.get("opc_ua_host") or "192.168.4.25"
+        self.opc_host = str(raw_opc_host).strip() or "192.168.4.25"
+
+        raw_opc_port = env_opc_port or self.config.get("opc_ua_port", 4840)
+        try:
+            self.opc_port = int(raw_opc_port)
+        except (TypeError, ValueError):
+            self.opc_port = 4840
+
+        raw_opc_path = env_opc_path or self.config.get("opc_ua_endpoint_path") or "/barcode/server"
+        self.opc_endpoint_path = str(raw_opc_path).strip() or "/barcode/server"
         self.opc_server: Optional[OpcUaServerThread] = None
 
         if self.opc_enabled:
-            self.opc_server = OpcUaServerThread(port=self.opc_port, parent=None)
+            self.opc_server = OpcUaServerThread(
+                port=self.opc_port,
+                endpoint_path=self.opc_endpoint_path,
+                host=self.opc_host,
+                parent=None,
+            )
             self.opc_server.status_changed.connect(self._on_opc_status_changed)
             self.opc_server.reset_baseline_requested.connect(self._on_reset_baseline)
             self.opc_server.set_baseline_requested.connect(self._on_opc_set_baseline)
             self.opc_server.clear_alarm_requested.connect(self._on_clear_alarm)
             self.opc_server.start()
-            self.opc_server.update_camera(self._current_device_info.name)
-            self._sync_opc_batch_state()
         else:
             self._last_opc_status_str = "Wyłączony w konfiguracji"
             self.batch_panel.update_opc_status(False, "Wyłączony w konfiguracji")
@@ -580,6 +598,8 @@ class MainWindow(QMainWindow):
         self.batch_panel.update_opc_status(running, endpoint_or_err)
         if running:
             self.status_bar.showMessage(f"Serwer OPC UA aktywny dla Ignition ({endpoint_or_err})", 4000)
+            if self.opc_server and self._current_device_info:
+                self.opc_server.update_camera(self._current_device_info.name)
             self._sync_opc_batch_state()
         else:
             self.status_bar.showMessage(f"Serwer OPC UA: {endpoint_or_err}", 3000)
@@ -1064,6 +1084,7 @@ class MainWindow(QMainWindow):
             "auto_save_mode": self._auto_save_mode,
             "baseline_code": self.batch_manager.baseline_code,
             "opc_ua_enabled": self.opc_enabled,
+            "opc_ua_host": self.opc_host,
             "opc_ua_port": self.opc_port
         }
         self.storage_manager.save_config(cfg_to_save)

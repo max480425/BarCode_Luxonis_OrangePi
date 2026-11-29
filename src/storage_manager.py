@@ -95,7 +95,10 @@ class StorageManager:
             "auto_switch_threshold": 10,
             "auto_save_on_detection": False,
             "auto_save_mode": "interval",  # 'interval' (każda skanowana klatka) lub 'detection_only' (tylko przy kodzie)
-            "baseline_code": None
+            "baseline_code": None,
+            "opc_ua_enabled": True,
+            "opc_ua_host": "192.168.4.25",
+            "opc_ua_port": 4840,
         }
 
         if not self.config_path.exists():

@@ -414,21 +414,34 @@ class BatchPanel(QWidget):
     def update_opc_status(self, running: bool, endpoint_or_msg: str) -> None:
         """Aktualizacja statusu serwera OPC UA (Ignition 8.3)."""
         if running:
-            port_label = "4840"
+            endpoint_label = "Port 4840"
             if "://" in endpoint_or_msg:
                 try:
                     host_port = endpoint_or_msg.split("://", 1)[1].split("/", 1)[0]
                     if ":" in host_port:
-                        port_label = host_port.rsplit(":", 1)[1]
+                        host_part, port_part = host_port.rsplit(":", 1)
+                        if host_part and host_part not in ("0.0.0.0", "::"):
+                            endpoint_label = f"{host_part}:{port_part}"
+                        else:
+                            endpoint_label = f"Port {port_part}"
+                    elif host_port:
+                        endpoint_label = host_port
                 except Exception:
                     pass
-            self.lbl_opc_status.setText(f"● OPC UA: Port {port_label} [Aktywny]")
+            self.lbl_opc_status.setText(f"● OPC UA: {endpoint_label} [Aktywny]")
             self.lbl_opc_status.setStyleSheet("color: #00ff88; font-size: 11px; font-weight: bold;")
             self.lbl_opc_status.setToolTip(f"Serwer OPC UA gotowy na połączenia z Ignition:\n{endpoint_or_msg}")
         else:
+            is_waiting = "oczekiwanie" in endpoint_or_msg.lower()
             self.lbl_opc_status.setText(f"● OPC UA: {endpoint_or_msg}")
-            self.lbl_opc_status.setStyleSheet("color: #ff4444; font-size: 11px;")
-            self.lbl_opc_status.setToolTip("Serwer OPC UA wyłączony lub błąd uruchomienia")
+            color = "#ffaa00" if is_waiting else "#ff4444"
+            self.lbl_opc_status.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: bold;")
+            if is_waiting:
+                self.lbl_opc_status.setToolTip(
+                    f"Oczekiwanie na dostępność skonfigurowanego interfejsu sieciowego OPC UA:\n{endpoint_or_msg}"
+                )
+            else:
+                self.lbl_opc_status.setToolTip("Serwer OPC UA wyłączony lub błąd uruchomienia")
 
     def update_batch_display(self) -> None:
         """Odświeża wyświetlanie wzorca partii, tabeli logów oraz stanu alarmu."""

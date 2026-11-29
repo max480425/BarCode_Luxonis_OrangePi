@@ -35,6 +35,8 @@ def test_storage_manager_nested_config_path():
         loaded = storage.load_config()
         assert loaded["exposure_us"] == 500
         assert loaded["opc_ua_port"] == 4840
+        assert loaded["opc_ua_host"] == "192.168.4.25"
+        assert loaded["opc_ua_enabled"] is True
     print("[OK] StorageManager poprawnie obsługuje zagnieżdżoną ścieżkę config.json.")
 
 
@@ -101,9 +103,13 @@ def test_mainwindow_snapshot_and_scan_finished_fixes():
             assert window.video_widget._saved_count_session == 1
             assert "RĘCZNY" in window.video_widget._last_saved_toast_text
 
-            # 3. Test dynamicznego portu OPC UA w BatchPanel
+            # 3. Test dynamicznego portu i hosta OPC UA w BatchPanel
             window.batch_panel.update_opc_status(True, "opc.tcp://0.0.0.0:4855/barcode/server")
             assert "4855" in window.batch_panel.lbl_opc_status.text()
+            window.batch_panel.update_opc_status(True, "opc.tcp://192.168.4.25:4840/barcode/server")
+            assert "192.168.4.25:4840" in window.batch_panel.lbl_opc_status.text()
+            window.batch_panel.update_opc_status(False, "Oczekiwanie na 192.168.4.25:4840...")
+            assert "192.168.4.25:4840" in window.batch_panel.lbl_opc_status.text()
 
             window.close()
             app.processEvents()
@@ -165,9 +171,62 @@ def test_linux_v4l2_exposure_calculation():
     print("[OK] Sterowanie ekspozycją poprawnie rozróżnia V4L2 (Linux) i DirectShow (Windows).")
 
 
+def test_opc_ua_host_configuration_and_env_override():
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tp = Path(tmp)
+        storage = StorageManager(output_dir=tp / "captures", config_path=tp / "config.json")
+        # Brak zapisanego opc_ua_host -> domyślnie 192.168.4.25
+        storage.save_config({"detection_interval_s": 0.0})
+
+        fake_cam = CameraDeviceInfo("opencv", "opencv:0", "Integrated Camera [USB #0]", index=0)
+
+        with patch("src.gui.main_window.enumerate_cameras", return_value=[fake_cam]), \
+             patch.object(CameraWorker, "start", return_value=None), \
+             patch.object(CameraWorker, "stop", return_value=None), \
+             patch("src.gui.main_window.OpcUaServerThread") as mock_opc_cls:
+            mock_srv = MagicMock()
+            mock_opc_cls.return_value = mock_srv
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("OPC_UA_HOST", None)
+                os.environ.pop("OPC_UA_PORT", None)
+                win = MainWindow(storage_manager=storage)
+                mock_opc_cls.assert_called_once_with(
+                    port=4840,
+                    endpoint_path="/barcode/server",
+                    host="192.168.4.25",
+                    parent=None,
+                )
+                assert win.opc_host == "192.168.4.25"
+                win.close()
+                app.processEvents()
+
+            saved = storage.load_config()
+            assert saved["opc_ua_host"] == "192.168.4.25"
+
+            # Nadpisanie przez zmienne środowiskowe (np. z docker-compose.yml)
+            mock_opc_cls.reset_mock()
+            with patch.dict(os.environ, {"OPC_UA_HOST": "192.168.4.99", "OPC_UA_PORT": "4844"}):
+                win2 = MainWindow(storage_manager=storage)
+                mock_opc_cls.assert_called_once_with(
+                    port=4844,
+                    endpoint_path="/barcode/server",
+                    host="192.168.4.99",
+                    parent=None,
+                )
+                assert win2.opc_host == "192.168.4.99"
+                assert win2.opc_port == 4844
+                win2.close()
+                app.processEvents()
+
+    print("[OK] MainWindow poprawnie przekazuje opc_ua_host (domyślnie 192.168.4.25) i respektuje OPC_UA_HOST.")
+
+
 if __name__ == "__main__":
     test_storage_manager_nested_config_path()
     test_mainwindow_snapshot_and_scan_finished_fixes()
     test_camera_resolution_migration_from_windows_config()
     test_linux_v4l2_exposure_calculation()
+    test_opc_ua_host_configuration_and_env_override()
     print("\n=== WSZYSTKIE TESTY NAPRAW I PRZENOŚNOŚCI ZAKOŃCZONE SUKCESEM! ===")

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
+import sys
 from datetime import datetime
 from typing import Optional
 from asyncua import Server, ua
@@ -25,15 +27,24 @@ class OpcUaServerThread(QThread):
         self,
         port: int = 4840,
         endpoint_path: str = "/barcode/server",
+        host: str = "192.168.4.25",
+        bind_retry_interval_s: float = 3.0,
         parent=None
     ) -> None:
         super().__init__(parent)
-        self.port = port
-        self.endpoint = f"opc.tcp://0.0.0.0:{self.port}{endpoint_path}"
+        clean_host = (host or "192.168.4.25").strip().strip("[]") or "192.168.4.25"
+        self.host = clean_host
+        self.port = int(port)
+        norm_path = endpoint_path if endpoint_path.startswith("/") else f"/{endpoint_path}"
+        self.endpoint_path = norm_path
+        url_host = f"[{self.host}]" if ":" in self.host else self.host
+        self.endpoint = f"opc.tcp://{url_host}:{self.port}{self.endpoint_path}"
+        self._bind_retry_interval_s = max(0.05, float(bind_retry_interval_s))
         self.server_name = "CanLine Barcode Verifier OPC UA Server"
         self.namespace_uri = "http://canline.vision/barcode"
 
         self._running = False
+        self._ready = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._server: Optional[Server] = None
         self._stop_event: Optional[asyncio.Event] = None
@@ -65,36 +76,90 @@ class OpcUaServerThread(QThread):
         self._scan_trigger_counter = 0
         self._heartbeat_counter = 0
 
+    @staticmethod
+    def _probe_bind(host: str, port: int) -> Optional[str]:
+        """Sprawdza lokalną dostępność adresu IP:port bez uruchamiania pełnego serwera asyncua."""
+        if not host or host in ("0.0.0.0", "::"):
+            return None
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as e:
+            return str(e)
+
+        last_err: Optional[str] = None
+        for family, socktype, proto, _, sockaddr in infos:
+            sock = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                if sys.platform != "win32" and hasattr(socket, "SO_REUSEADDR"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(sockaddr)
+                return None
+            except OSError as e:
+                last_err = str(e)
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+        return last_err or f"Adres {host}:{port} jest niedostępny"
+
+    def _clear_node_refs(self) -> None:
+        self._node_code = None
+        self._node_last_detected_code = None
+        self._node_last_detected_code_time = None
+        self._node_format = None
+        self._node_is_match = None
+        self._node_baseline = None
+        self._node_alarm = None
+        self._node_mismatch_streak = None
+        self._node_duration = None
+        self._node_total_scans = None
+        self._node_matched_count = None
+        self._node_mismatched_count = None
+        self._node_camera = None
+        self._node_trigger = None
+        self._node_heartbeat = None
+        self._node_timestamp = None
+        self._node_cmd_reset = None
+        self._node_cmd_set_baseline = None
+        self._node_cmd_clear_alarm = None
+
     def run(self) -> None:
         """Pętla główna wątku serwera OPC UA z własną pętlą zdarzeń asyncio."""
         self._running = True
+        self._ready = False
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
+        had_error = False
 
         try:
             self._loop.run_until_complete(self._run_server())
         except Exception as e:
+            had_error = True
             logger.error("Błąd krytyczny serwera OPC UA: %s", e)
             self.status_changed.emit(False, f"Błąd: {str(e)}")
         finally:
+            self._ready = False
+            self._clear_node_refs()
             self._cleanup_loop()
             self._running = False
-            self.status_changed.emit(False, "Serwer zatrzymany")
+            if not had_error:
+                self.status_changed.emit(False, "Serwer zatrzymany")
 
-    async def _run_server(self) -> None:
-        """Asynchroniczna inicjalizacja, konfiguracja struktury węzłów i uruchomienie serwera."""
-        logger.info("Inicjalizacja serwera OPC UA na porcie %d (%s)...", self.port, self.endpoint)
-
-        self._server = Server()
-        await self._server.init()
-        self._server.set_endpoint(self.endpoint)
-        self._server.set_server_name(self.server_name)
+    async def _init_and_start_server(self) -> Server:
+        """Konfiguruje strukturę węzłów OPC UA i uruchamia serwer na skonfigurowanym endpointcie."""
+        server = Server()
+        await server.init()
+        server.set_endpoint(self.endpoint)
+        server.set_server_name(self.server_name)
 
         # Rejestracja dedykowanej przestrzeni nazw dla czytnika linii puszkarskiej
-        idx = await self._server.register_namespace(self.namespace_uri)
+        idx = await server.register_namespace(self.namespace_uri)
 
         # Utworzenie głównego obiektu nadrzędnego BarcodeScanner
-        obj_scanner = await self._server.nodes.objects.add_object(idx, "BarcodeScanner")
+        obj_scanner = await server.nodes.objects.add_object(idx, "BarcodeScanner")
 
         # ---------------------------------------------------------------------
         # 1. TAGI STATUSU I WYNIKÓW DETEKCJI (Read-Only dla Ignition)
@@ -129,11 +194,69 @@ class OpcUaServerThread(QThread):
         await self._node_cmd_clear_alarm.set_writable()
 
         # Uruchomienie serwera
-        await self._server.start()
-        logger.info("Serwer OPC UA wystartował pomyślnie. Gotowy na połączenia z Ignition: %s", self.endpoint)
-        self.status_changed.emit(True, self.endpoint)
+        await server.start()
+        return server
 
+    async def _run_server(self) -> None:
+        """Asynchroniczna inicjalizacja, oczekiwanie na interfejs sieciowy i pętla pracy serwera."""
+        logger.info("Inicjalizacja serwera OPC UA (%s)...", self.endpoint)
         self._stop_event = asyncio.Event()
+        last_bind_err: Optional[str] = None
+
+        while not self._stop_event.is_set():
+            probe_err = self._probe_bind(self.host, self.port)
+            if probe_err is not None:
+                if probe_err != last_bind_err:
+                    logger.warning(
+                        "Interfejs OPC UA %s:%d jest obecnie niedostępny (%s). Ponowna próba co %.1f s...",
+                        self.host,
+                        self.port,
+                        probe_err,
+                        self._bind_retry_interval_s,
+                    )
+                    last_bind_err = probe_err
+                self.status_changed.emit(False, f"Oczekiwanie na {self.host}:{self.port}...")
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=self._bind_retry_interval_s)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            server: Optional[Server] = None
+            try:
+                server = await self._init_and_start_server()
+                self._server = server
+                self._ready = True
+                logger.info("Serwer OPC UA wystartował pomyślnie. Gotowy na połączenia z Ignition: %s", self.endpoint)
+                self.status_changed.emit(True, self.endpoint)
+                break
+            except OSError as e:
+                self._ready = False
+                self._clear_node_refs()
+                if server is not None:
+                    try:
+                        await server.stop()
+                    except Exception:
+                        pass
+                self._server = None
+                err_str = str(e)
+                if err_str != last_bind_err:
+                    logger.warning(
+                        "Nie udało się zbindować OPC UA na %s:%d (%s). Ponowna próba co %.1f s...",
+                        self.host,
+                        self.port,
+                        err_str,
+                        self._bind_retry_interval_s,
+                    )
+                    last_bind_err = err_str
+                self.status_changed.emit(False, f"Oczekiwanie na {self.host}:{self.port}...")
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=self._bind_retry_interval_s)
+                except asyncio.TimeoutError:
+                    pass
+
+        if self._stop_event.is_set() or self._server is None:
+            return
 
         # Pętla watchdoga (Heartbeat) oraz nasłuchu komend z Ignition
         while not self._stop_event.is_set():
@@ -176,8 +299,11 @@ class OpcUaServerThread(QThread):
                 pass
 
         # Zatrzymanie serwera OPC UA
+        self._ready = False
         logger.info("Zamykanie serwera OPC UA...")
-        await self._server.stop()
+        if self._server is not None:
+            await self._server.stop()
+            self._server = None
         logger.info("Serwer OPC UA został zatrzymany.")
 
     def _cleanup_loop(self) -> None:
@@ -206,6 +332,17 @@ class OpcUaServerThread(QThread):
     # =========================================================================
     # METODY SYNCHRONIZACJI DANYCH Z APLIKACJI DO OPC UA (BEZPIECZNE WĄTKOWO)
     # =========================================================================
+    def _schedule_coroutine(self, coro) -> None:
+        """Bezpiecznie planuje wykonanie korutyny na pętli wątku OPC UA."""
+        loop = self._loop
+        if not self._running or not self._ready or loop is None or loop.is_closed():
+            coro.close()
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            coro.close()
+
     def publish_detection(
         self,
         code: str,
@@ -214,7 +351,7 @@ class OpcUaServerThread(QThread):
         duration_ms: float
     ) -> None:
         """Przekazuje wyniki ostatniej detekcji kodu do przestrzeni tagów OPC UA."""
-        if not self._running or self._loop is None or self._node_code is None:
+        if not self._running or not self._ready or self._loop is None or self._node_code is None:
             return
 
         self._scan_trigger_counter = (self._scan_trigger_counter + 1) % 4294967295
@@ -223,23 +360,30 @@ class OpcUaServerThread(QThread):
 
         async def _update():
             try:
+                if not self._ready or self._node_code is None:
+                    return
                 await self._node_code.write_value(str(code))
                 if code_str:
                     if self._node_last_detected_code is not None:
                         await self._node_last_detected_code.write_value(code_str)
                     if self._node_last_detected_code_time is not None:
                         await self._node_last_detected_code_time.write_value(ts_now)
-                await self._node_format.write_value(str(format_str))
-                await self._node_is_match.write_value(bool(is_match))
-                await self._node_duration.write_value(float(duration_ms))
-                await self._node_timestamp.write_value(ts_now)
-                await self._node_trigger.write_value(
-                    ua.DataValue(ua.Variant(self._scan_trigger_counter, ua.VariantType.UInt32))
-                )
+                if self._node_format is not None:
+                    await self._node_format.write_value(str(format_str))
+                if self._node_is_match is not None:
+                    await self._node_is_match.write_value(bool(is_match))
+                if self._node_duration is not None:
+                    await self._node_duration.write_value(float(duration_ms))
+                if self._node_timestamp is not None:
+                    await self._node_timestamp.write_value(ts_now)
+                if self._node_trigger is not None:
+                    await self._node_trigger.write_value(
+                        ua.DataValue(ua.Variant(self._scan_trigger_counter, ua.VariantType.UInt32))
+                    )
             except Exception as e:
                 logger.debug("Błąd zapisu wyników detekcji do OPC UA: %s", e)
 
-        asyncio.run_coroutine_threadsafe(_update(), self._loop)
+        self._schedule_coroutine(_update())
 
     def update_batch_state(
         self,
@@ -251,41 +395,50 @@ class OpcUaServerThread(QThread):
         mismatched: int
     ) -> None:
         """Aktualizuje stan partii i statystyki w OPC UA."""
-        if not self._running or self._loop is None or self._node_baseline is None:
+        if not self._running or not self._ready or self._loop is None or self._node_baseline is None:
             return
 
         b_code = str(baseline_code) if baseline_code else ""
 
         async def _update():
             try:
+                if not self._ready or self._node_baseline is None:
+                    return
                 await self._node_baseline.write_value(b_code)
-                await self._node_alarm.write_value(bool(alarm))
-                await self._node_mismatch_streak.write_value(
-                    ua.DataValue(ua.Variant(int(mismatch_streak), ua.VariantType.Int32))
-                )
-                await self._node_total_scans.write_value(
-                    ua.DataValue(ua.Variant(int(total_scans), ua.VariantType.UInt32))
-                )
-                await self._node_matched_count.write_value(
-                    ua.DataValue(ua.Variant(int(matched), ua.VariantType.UInt32))
-                )
-                await self._node_mismatched_count.write_value(
-                    ua.DataValue(ua.Variant(int(mismatched), ua.VariantType.UInt32))
-                )
+                if self._node_alarm is not None:
+                    await self._node_alarm.write_value(bool(alarm))
+                if self._node_mismatch_streak is not None:
+                    await self._node_mismatch_streak.write_value(
+                        ua.DataValue(ua.Variant(int(mismatch_streak), ua.VariantType.Int32))
+                    )
+                if self._node_total_scans is not None:
+                    await self._node_total_scans.write_value(
+                        ua.DataValue(ua.Variant(int(total_scans), ua.VariantType.UInt32))
+                    )
+                if self._node_matched_count is not None:
+                    await self._node_matched_count.write_value(
+                        ua.DataValue(ua.Variant(int(matched), ua.VariantType.UInt32))
+                    )
+                if self._node_mismatched_count is not None:
+                    await self._node_mismatched_count.write_value(
+                        ua.DataValue(ua.Variant(int(mismatched), ua.VariantType.UInt32))
+                    )
             except Exception as e:
                 logger.debug("Błąd zapisu stanu partii do OPC UA: %s", e)
 
-        asyncio.run_coroutine_threadsafe(_update(), self._loop)
+        self._schedule_coroutine(_update())
 
     def update_camera(self, camera_name: str) -> None:
         """Aktualizuje nazwę aktualnie aktywnej kamery w OPC UA."""
-        if not self._running or self._loop is None or self._node_camera is None:
+        if not self._running or not self._ready or self._loop is None or self._node_camera is None:
             return
 
         async def _update():
             try:
+                if not self._ready or self._node_camera is None:
+                    return
                 await self._node_camera.write_value(str(camera_name))
             except Exception as e:
                 logger.debug("Błąd zapisu kamery do OPC UA: %s", e)
 
-        asyncio.run_coroutine_threadsafe(_update(), self._loop)
+        self._schedule_coroutine(_update())

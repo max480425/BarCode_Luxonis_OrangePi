@@ -23,7 +23,9 @@ def test_opc_ua_server_full_integration():
     app = QApplication.instance() or QApplication(sys.argv)
 
     test_port = 4842
-    server = OpcUaServerThread(port=test_port, endpoint_path="/barcode/test")
+    test_host = "127.0.0.1"
+    server = OpcUaServerThread(port=test_port, endpoint_path="/barcode/test", host=test_host)
+    assert server.endpoint == f"opc.tcp://{test_host}:{test_port}/barcode/test"
     server_started = [False]
     received_commands = []
 
@@ -63,6 +65,10 @@ def test_opc_ua_server_full_integration():
         client = Client(url=url)
         async with client:
             print("[OK] Połączono klienta OPC UA!")
+            endpoints = await client.get_endpoints()
+            assert any(ep.EndpointUrl == url for ep in endpoints), (
+                f"Serwer powinien ogłaszać endpoint {url}, otrzymano: {[ep.EndpointUrl for ep in endpoints]}"
+            )
             ns_idx = await client.get_namespace_index("http://canline.vision/barcode")
             
             # Wyszukujemy węzły
@@ -178,5 +184,48 @@ def test_opc_ua_server_full_integration():
     print("=== TEST SERWERA OPC UA ZAKOŃCZONY SUKCESEM! ===")
 
 
+def test_opc_ua_default_endpoint_and_unavailable_ip_retry():
+    print("=== Test domyślnego endpointu OPC UA (192.168.4.25) i oczekiwania na interfejs ===")
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    default_srv = OpcUaServerThread()
+    assert default_srv.host == "192.168.4.25"
+    assert default_srv.port == 4840
+    assert default_srv.endpoint == "opc.tcp://192.168.4.25:4840/barcode/server"
+
+    # Symulacja braku adresu IP na maszynie lokalnej (RFC 5737 TEST-NET-1)
+    waiting_srv = OpcUaServerThread(
+        port=4849,
+        endpoint_path="/barcode/server",
+        host="192.0.2.25",
+        bind_retry_interval_s=0.1,
+    )
+    statuses = []
+    waiting_srv.status_changed.connect(lambda running, msg: statuses.append((running, msg)))
+
+    waiting_srv.start()
+    deadline = time.monotonic() + 3.0
+    while not statuses and time.monotonic() < deadline:
+        time.sleep(0.05)
+        app.processEvents()
+
+    assert len(statuses) >= 1, "Powinien wyemitować status oczekiwania na niedostępny interfejs"
+    assert statuses[0][0] is False
+    assert "192.0.2.25:4849" in statuses[0][1]
+
+    # Wywołania publikacji w trakcie oczekiwania nie mogą rzucać wyjątków
+    waiting_srv.publish_detection("5901234567893", "EAN_13", True, 10.0)
+    waiting_srv.update_batch_state("5901234567893", False, 0, 1, 1, 0)
+    waiting_srv.update_camera("OAK-1")
+
+    t_stop0 = time.monotonic()
+    waiting_srv.stop()
+    stop_elapsed = time.monotonic() - t_stop0
+    assert not waiting_srv.isRunning(), "Wątek OPC UA powinien zatrzymać się czysto w trakcie oczekiwania"
+    assert stop_elapsed < 2.0, f"Zatrzymanie w trakcie oczekiwania trwało zbyt długo: {stop_elapsed:.2f}s"
+    print(f"[OK] Domyślny endpoint: {default_srv.endpoint}; oczekiwanie na brakujące IP i czysty stop ({stop_elapsed:.2f}s) OK!")
+
+
 if __name__ == "__main__":
     test_opc_ua_server_full_integration()
+    test_opc_ua_default_endpoint_and_unavailable_ip_retry()

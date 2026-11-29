@@ -54,7 +54,7 @@ Aplikacja desktopowa z interfejsem graficznym (PySide6 / Qt) dedykowana do test�
 ### 6. Integracja z Ignition 8.3 przez OPC UA (Ethernet / LAN)
 Aplikacja zawiera wbudowany serwer **OPC UA** działający w osobnym asynchronicznym wątku, gotowy do natychmiastowego połączenia z Ignition 8.3 (i starszymi).
 
-* **Adres Endpointu:** `opc.tcp://<IP_KOMPUTERA>:4840/barcode/server`
+* **Adres Endpointu:** `opc.tcp://192.168.4.25:4840/barcode/server` *(domyślnie zbindowany do drugiego portu Ethernet na Orange Pi; konfigurowalne przez `opc_ua_host` / `opc_ua_port` w `config.json` lub `OPC_UA_HOST` / `OPC_UA_PORT` w `docker-compose.yml`)*
 * **Polityka bezpieczeństwa:** `None` (Anonymous / No Security na sieci przemysłowej)
 * **Przestrzeń nazw (Namespace):** `http://canline.vision/barcode`
 * **Folder w przestrzeni adresowej:** `Objects/BarcodeScanner`
@@ -88,7 +88,7 @@ Aplikacja zawiera wbudowany serwer **OPC UA** działający w osobnym asynchronic
 1. Otwórz w przeglądarce **Ignition Gateway** (`http://localhost:8088`).
 2. Przejdź do: **Config → OPC Connections → OPC UA**.
 3. Kliknij **Create new OPC UA Connection**.
-4. Wpisz Endpoint URL: `opc.tcp://<IP_KOMPUTERA_Z_KAMERĄ>:4840/barcode/server` (Security: `None`).
+4. Wpisz Endpoint URL: `opc.tcp://192.168.4.25:4840/barcode/server` (Security: `None`).
 5. Kliknij **Save** — status zmieni się na **Connected**.
 6. W **Ignition Designer** w drzewie *Tag Browser* wybierz *OPC Browser*, rozwiń `BarcodeScanner` i przeciągnij tagi do projektu!
 

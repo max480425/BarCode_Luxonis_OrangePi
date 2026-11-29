@@ -42,5 +42,9 @@ services:
       - START_MAXIMIZED=1
       - CAPTURES_DIR=/app/captures
       - CONFIG_PATH=/app/data/config.json
+      # Drugi port Ethernet na Orange Pi 5 (adres dla serwera OPC UA / Ignition 8.3).
+      # Nadpisuje opc_ua_host z config.json; dla testów pod Windows Docker Desktop bez host networking zmień na 0.0.0.0.
+      - OPC_UA_HOST=192.168.4.25
+      - OPC_UA_PORT=4840
       - OPENBLAS_CORETYPE=ARMV8
       - QT_X11_NO_MITSHM=1

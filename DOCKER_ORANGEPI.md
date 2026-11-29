@@ -25,7 +25,7 @@ Sprawdź szczególnie:
 *(Uwaga: Docker Desktop na Windows nie przekazuje bezpośrednio kamer USB do kontenera bez dodatkowego `usbipd`, ale pozwala sprawdzić sam interfejs noVNC i serwer OPC UA).*
 ```powershell
 docker build -t barcode-verifier .
-docker run --rm -p 4840:4840 -p 6080:6080 -e GUI_MODE=novnc barcode-verifier
+docker run --rm -p 4840:4840 -p 6080:6080 -e GUI_MODE=novnc -e OPC_UA_HOST=0.0.0.0 barcode-verifier
 ```
 Po uruchomieniu otwórz w przeglądarce:
 `http://localhost:6080/vnc.html?autoconnect=true&resize=scale`
@@ -59,10 +59,11 @@ Po uruchomieniu otwórz w przeglądarce:
   http://<IP_ORANGE_PI>:6080/vnc.html?autoconnect=true&resize=scale
   ```
   *(Opcjonalnie: ustaw `VNC_PASSWORD=twojehaslo` w `docker-compose.yml`, aby zabezpieczyć dostęp hasłem).*
-* **Połączenie z Ignition 8.3 (OPC UA):**
+* **Połączenie z Ignition 8.3 (OPC UA — drugi port Ethernet na Orange Pi 5):**
   ```text
-  opc.tcp://<IP_ORANGE_PI>:4840/barcode/server
+  opc.tcp://192.168.4.25:4840/barcode/server
   ```
+  *(Adres interfejsu sieciowego można zmienić w `docker-compose.yml` przez `OPC_UA_HOST` / `OPC_UA_PORT` lub w `data/config.json` przez `opc_ua_host` / `opc_ua_port`. Gdy drugi port Ethernet nie jest jeszcze aktywny w trakcie startu systemu, serwer automatycznie oczekuje na pojawienie się adresu `192.168.4.25` i uruchamia endpoint zaraz po podniesieniu interfejsu).*
 * **Trwałość danych:**
   * Konfiguracja aplikacji zapisuje się w `./data/config.json` na hoście.
   * Zrzuty PNG zapisują się w `./captures/` na hoście.
