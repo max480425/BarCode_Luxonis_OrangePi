@@ -4,8 +4,9 @@ import asyncio
 import logging
 import socket
 import sys
-from datetime import datetime
-from typing import Optional
+import time
+from datetime import datetime, timezone
+from typing import Dict, Optional, Set, Tuple
 from asyncua import Server, ua
 from PySide6.QtCore import QThread, Signal
 
@@ -72,9 +73,28 @@ class OpcUaServerThread(QThread):
         self._node_cmd_set_baseline = None
         self._node_cmd_clear_alarm = None
 
-        # Liczniki wewnętrzne
+        # Liczniki wewnętrzne i diagnostyka sesji/subskrypcji
         self._scan_trigger_counter = 0
         self._heartbeat_counter = 0
+        self._diag_clients_count = 0
+        self._diag_subs_count = 0
+
+    @staticmethod
+    def _make_data_value(value, variant_type: ua.VariantType) -> ua.DataValue:
+        """Tworzy obiekt DataValue z jawnym statusem Good i znacznikiem czasu UTC."""
+        return ua.DataValue(
+            ua.Variant(value, variant_type),
+            StatusCode=ua.StatusCode(ua.StatusCodes.Good),
+            SourceTimestamp=datetime.now(timezone.utc),
+        )
+
+    def get_diagnostics(self) -> Dict[str, int]:
+        """Zwraca bezpieczny wątkowo migawkowy stan licznika Heartbeat oraz aktywnych klientów/subskrypcji."""
+        return {
+            "heartbeat": int(self._heartbeat_counter),
+            "clients": int(self._diag_clients_count),
+            "subscriptions": int(self._diag_subs_count),
+        }
 
     @staticmethod
     def _probe_bind(host: str, port: int) -> Optional[str]:
@@ -154,6 +174,8 @@ class OpcUaServerThread(QThread):
         await server.init()
         server.set_endpoint(self.endpoint)
         server.set_server_name(self.server_name)
+        server.set_security_policy([ua.SecurityPolicyType.NoSecurity])
+        server.iserver.max_session_timeout_ms = 3_600_000
 
         # Rejestracja dedykowanej przestrzeni nazw dla czytnika linii puszkarskiej
         idx = await server.register_namespace(self.namespace_uri)
@@ -195,6 +217,18 @@ class OpcUaServerThread(QThread):
 
         # Uruchomienie serwera
         await server.start()
+        if server.bserver is not None and server.bserver._server is not None:
+            for sock in server.bserver._server.sockets:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    if hasattr(socket, "TCP_KEEPIDLE"):
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15)
+                    if hasattr(socket, "TCP_KEEPINTVL"):
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+                    if hasattr(socket, "TCP_KEEPCNT"):
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+                except OSError:
+                    pass
         return server
 
     async def _run_server(self) -> None:
@@ -258,36 +292,94 @@ class OpcUaServerThread(QThread):
         if self._stop_event.is_set() or self._server is None:
             return
 
-        # Pętla watchdoga (Heartbeat) oraz nasłuchu komend z Ignition
+        # Pętla watchdoga (Heartbeat), diagnostyki subskrypcji oraz nasłuchu komend z Ignition
+        last_diag_tuple: Optional[Tuple[int, int]] = None
+        last_diag_log_ts = time.monotonic()
+        reported_dead_subs: Set[int] = set()
+
         while not self._stop_event.is_set():
             try:
-                # 1. Zwiększenie licznika Heartbeat (Watchdog dla Ignition)
-                self._heartbeat_counter = (self._heartbeat_counter + 1) % 4294967295
-                await self._node_heartbeat.write_value(
-                    ua.DataValue(ua.Variant(self._heartbeat_counter, ua.VariantType.UInt32))
-                )
+                async def _tick_io() -> None:
+                    # 1. Zwiększenie licznika Heartbeat (Watchdog dla Ignition)
+                    self._heartbeat_counter = (self._heartbeat_counter + 1) % 4294967295
+                    await self._node_heartbeat.write_value(
+                        self._make_data_value(self._heartbeat_counter, ua.VariantType.UInt32)
+                    )
 
-                # 2. Sprawdzenie, czy Ignition wydał rozkaz resetu wzorca
-                val_reset = await self._node_cmd_reset.read_value()
-                if val_reset:
-                    logger.info("OPC UA: Odebrano rozkaz Cmd_ResetBaseline z Ignition!")
-                    self.reset_baseline_requested.emit()
-                    await self._node_cmd_reset.write_value(False)
+                    # 2. Sprawdzenie, czy Ignition wydał rozkaz resetu wzorca
+                    val_reset = await self._node_cmd_reset.read_value()
+                    if val_reset:
+                        logger.info("OPC UA: Odebrano rozkaz Cmd_ResetBaseline z Ignition!")
+                        self.reset_baseline_requested.emit()
+                        await self._node_cmd_reset.write_value(
+                            self._make_data_value(False, ua.VariantType.Boolean)
+                        )
 
-                # 3. Sprawdzenie, czy Ignition wpisał nowy kod wzorcowy partii
-                val_set_code = await self._node_cmd_set_baseline.read_value()
-                if val_set_code and str(val_set_code).strip():
-                    new_code = str(val_set_code).strip()
-                    logger.info("OPC UA: Odebrano rozkaz Cmd_SetBaseline z Ignition: '%s'", new_code)
-                    self.set_baseline_requested.emit(new_code)
-                    await self._node_cmd_set_baseline.write_value("")
+                    # 3. Sprawdzenie, czy Ignition wpisał nowy kod wzorcowy partii
+                    val_set_code = await self._node_cmd_set_baseline.read_value()
+                    if val_set_code and str(val_set_code).strip():
+                        new_code = str(val_set_code).strip()
+                        logger.info("OPC UA: Odebrano rozkaz Cmd_SetBaseline z Ignition: '%s'", new_code)
+                        self.set_baseline_requested.emit(new_code)
+                        await self._node_cmd_set_baseline.write_value(
+                            self._make_data_value("", ua.VariantType.String)
+                        )
 
-                # 4. Sprawdzenie, czy Ignition wyciszył alarm
-                val_clear_alarm = await self._node_cmd_clear_alarm.read_value()
-                if val_clear_alarm:
-                    logger.info("OPC UA: Odebrano rozkaz Cmd_ClearAlarm z Ignition!")
-                    self.clear_alarm_requested.emit()
-                    await self._node_cmd_clear_alarm.write_value(False)
+                    # 4. Sprawdzenie, czy Ignition wyciszył alarm
+                    val_clear_alarm = await self._node_cmd_clear_alarm.read_value()
+                    if val_clear_alarm:
+                        logger.info("OPC UA: Odebrano rozkaz Cmd_ClearAlarm z Ignition!")
+                        self.clear_alarm_requested.emit()
+                        await self._node_cmd_clear_alarm.write_value(
+                            self._make_data_value(False, ua.VariantType.Boolean)
+                        )
+
+                await asyncio.wait_for(_tick_io(), timeout=2.0)
+
+                # 5. Lekka diagnostyka połączeń TCP i subskrypcji w asyncua
+                srv = self._server
+                if srv is not None:
+                    clients_cnt = len(srv.bserver.clients) if srv.bserver is not None else 0
+                    subs_map = srv.iserver.subscription_service.subscriptions
+                    subs_cnt = len(subs_map)
+                    self._diag_clients_count = clients_cnt
+                    self._diag_subs_count = subs_cnt
+
+                    for sub_id, sub in list(subs_map.items()):
+                        sub_task = getattr(sub, "_task", None)
+                        if sub_task is not None and sub_task.done() and not getattr(sub, "_closing", False):
+                            if sub_id not in reported_dead_subs:
+                                reported_dead_subs.add(sub_id)
+                                try:
+                                    exc = sub_task.exception()
+                                except BaseException as e:
+                                    exc = e
+                                logger.error(
+                                    "OPC UA: Pętla subskrypcji #%s zakończyła działanie niespodziewanie (exc=%r, HB=%d)!",
+                                    sub_id,
+                                    exc,
+                                    self._heartbeat_counter,
+                                )
+
+                    now_mono = time.monotonic()
+                    cur_tuple = (clients_cnt, subs_cnt)
+                    if cur_tuple != last_diag_tuple:
+                        logger.info(
+                            "OPC UA status połączeń: klienci=%d, subskrypcje=%d (HB=%d)",
+                            clients_cnt,
+                            subs_cnt,
+                            self._heartbeat_counter,
+                        )
+                        last_diag_tuple = cur_tuple
+                        last_diag_log_ts = now_mono
+                    elif now_mono - last_diag_log_ts >= 300.0:
+                        logger.info(
+                            "OPC UA watchdog (5 min): HB=%d, klienci=%d, subskrypcje=%d",
+                            self._heartbeat_counter,
+                            clients_cnt,
+                            subs_cnt,
+                        )
+                        last_diag_log_ts = now_mono
 
             except Exception as e:
                 logger.warning("Błąd w pętli obsługi OPC UA: %s", e)
@@ -300,6 +392,8 @@ class OpcUaServerThread(QThread):
 
         # Zatrzymanie serwera OPC UA
         self._ready = False
+        self._diag_clients_count = 0
+        self._diag_subs_count = 0
         logger.info("Zamykanie serwera OPC UA...")
         if self._server is not None:
             await self._server.stop()
@@ -362,23 +456,27 @@ class OpcUaServerThread(QThread):
             try:
                 if not self._ready or self._node_code is None:
                     return
-                await self._node_code.write_value(str(code))
+                await self._node_code.write_value(self._make_data_value(str(code), ua.VariantType.String))
                 if code_str:
                     if self._node_last_detected_code is not None:
-                        await self._node_last_detected_code.write_value(code_str)
+                        await self._node_last_detected_code.write_value(
+                            self._make_data_value(code_str, ua.VariantType.String)
+                        )
                     if self._node_last_detected_code_time is not None:
-                        await self._node_last_detected_code_time.write_value(ts_now)
+                        await self._node_last_detected_code_time.write_value(
+                            self._make_data_value(ts_now, ua.VariantType.String)
+                        )
                 if self._node_format is not None:
-                    await self._node_format.write_value(str(format_str))
+                    await self._node_format.write_value(self._make_data_value(str(format_str), ua.VariantType.String))
                 if self._node_is_match is not None:
-                    await self._node_is_match.write_value(bool(is_match))
+                    await self._node_is_match.write_value(self._make_data_value(bool(is_match), ua.VariantType.Boolean))
                 if self._node_duration is not None:
-                    await self._node_duration.write_value(float(duration_ms))
+                    await self._node_duration.write_value(self._make_data_value(float(duration_ms), ua.VariantType.Double))
                 if self._node_timestamp is not None:
-                    await self._node_timestamp.write_value(ts_now)
+                    await self._node_timestamp.write_value(self._make_data_value(ts_now, ua.VariantType.String))
                 if self._node_trigger is not None:
                     await self._node_trigger.write_value(
-                        ua.DataValue(ua.Variant(self._scan_trigger_counter, ua.VariantType.UInt32))
+                        self._make_data_value(self._scan_trigger_counter, ua.VariantType.UInt32)
                     )
             except Exception as e:
                 logger.debug("Błąd zapisu wyników detekcji do OPC UA: %s", e)
@@ -404,24 +502,24 @@ class OpcUaServerThread(QThread):
             try:
                 if not self._ready or self._node_baseline is None:
                     return
-                await self._node_baseline.write_value(b_code)
+                await self._node_baseline.write_value(self._make_data_value(b_code, ua.VariantType.String))
                 if self._node_alarm is not None:
-                    await self._node_alarm.write_value(bool(alarm))
+                    await self._node_alarm.write_value(self._make_data_value(bool(alarm), ua.VariantType.Boolean))
                 if self._node_mismatch_streak is not None:
                     await self._node_mismatch_streak.write_value(
-                        ua.DataValue(ua.Variant(int(mismatch_streak), ua.VariantType.Int32))
+                        self._make_data_value(int(mismatch_streak), ua.VariantType.Int32)
                     )
                 if self._node_total_scans is not None:
                     await self._node_total_scans.write_value(
-                        ua.DataValue(ua.Variant(int(total_scans), ua.VariantType.UInt32))
+                        self._make_data_value(int(total_scans), ua.VariantType.UInt32)
                     )
                 if self._node_matched_count is not None:
                     await self._node_matched_count.write_value(
-                        ua.DataValue(ua.Variant(int(matched), ua.VariantType.UInt32))
+                        self._make_data_value(int(matched), ua.VariantType.UInt32)
                     )
                 if self._node_mismatched_count is not None:
                     await self._node_mismatched_count.write_value(
-                        ua.DataValue(ua.Variant(int(mismatched), ua.VariantType.UInt32))
+                        self._make_data_value(int(mismatched), ua.VariantType.UInt32)
                     )
             except Exception as e:
                 logger.debug("Błąd zapisu stanu partii do OPC UA: %s", e)
@@ -437,7 +535,7 @@ class OpcUaServerThread(QThread):
             try:
                 if not self._ready or self._node_camera is None:
                     return
-                await self._node_camera.write_value(str(camera_name))
+                await self._node_camera.write_value(self._make_data_value(str(camera_name), ua.VariantType.String))
             except Exception as e:
                 logger.debug("Błąd zapisu kamery do OPC UA: %s", e)
 

@@ -151,12 +151,36 @@ def test_opc_ua_server_full_integration():
             assert await node_last_code_time.read_value() != read_last_code_time
             print("[OK] Kolejny odczyt zaktualizował LastDetectedCode i LastDetectedCodeTime.")
 
-            # 3. Test Heartbeat (watchdog)
-            hb1 = await node_heartbeat.read_value()
+            # 3. Test Heartbeat (watchdog), znaczników SourceTimestamp oraz subskrypcji + diagnostyki
+            dv_hb1 = await node_heartbeat.read_data_value()
+            assert dv_hb1.SourceTimestamp is not None, "Heartbeat musi mieć ustawiony SourceTimestamp (UTC)"
+            assert dv_hb1.StatusCode.is_good()
+            hb1 = dv_hb1.Value.Value
             await asyncio.sleep(0.7)
-            hb2 = await node_heartbeat.read_value()
-            print(f"[OK] Heartbeat watchdog rośnie: {hb1} -> {hb2}")
-            assert hb2 >= hb1, "Heartbeat powinien inkrementować"
+            dv_hb2 = await node_heartbeat.read_data_value()
+            hb2 = dv_hb2.Value.Value
+            print(f"[OK] Heartbeat watchdog rośnie: {hb1} -> {hb2} (SourceTimestamp={dv_hb2.SourceTimestamp})")
+            assert hb2 > hb1, "Heartbeat powinien inkrementować"
+
+            dv_code = await node_code.read_data_value()
+            assert dv_code.SourceTimestamp is not None, "CurrentCode musi mieć SourceTimestamp"
+
+            # Test realnej subskrypcji na Heartbeat (jak w Ignition 8.3)
+            sub_values = []
+
+            class _SubHandler:
+                def datachange_notification(self, _node, val, _data):
+                    sub_values.append(val)
+
+            sub = await client.create_subscription(200, _SubHandler())
+            await sub.subscribe_data_change(node_heartbeat)
+            await asyncio.sleep(0.8)
+            diag = server.get_diagnostics()
+            assert diag["clients"] >= 1, f"Oczekiwano >=1 klienta OPC UA, było: {diag}"
+            assert diag["subscriptions"] >= 1, f"Oczekiwano >=1 aktywnej subskrypcji, było: {diag}"
+            assert len(sub_values) >= 2, f"Subskrypcja powinna otrzymywać przyrosty Heartbeat, otrzymano: {sub_values}"
+            await sub.delete()
+            print(f"[OK] Subskrypcja OPC UA otrzymuje zmiany Heartbeat ({sub_values}); diag={diag}")
 
             # 4. Klient wysyła komendę zmiany wzorca z Ignition
             print("Klient zapisuje nowy kod wzorcowy do Cmd_SetBaseline...")

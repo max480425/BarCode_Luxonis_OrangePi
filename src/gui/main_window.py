@@ -970,6 +970,13 @@ class MainWindow(QMainWindow):
         self._refresh_resource_monitor()
 
     def _collect_app_telemetry(self) -> dict:
+        opc_status = self._last_opc_status_str
+        if self.opc_server is not None and self.opc_server.isRunning():
+            diag = self.opc_server.get_diagnostics()
+            opc_status = (
+                f"{opc_status} | HB: {diag['heartbeat']}, "
+                f"klienci: {diag['clients']}, subskrypcje: {diag['subscriptions']}"
+            )
         return {
             "camera_name": self._current_device_info.name if self._current_device_info else "-",
             "fps": self._current_fps,
@@ -977,7 +984,7 @@ class MainWindow(QMainWindow):
             "decode_ms": self._last_decode_ms,
             "total_scans": self.batch_manager.stats.total_frames_analyzed,
             "interval_s": self.camera_controls.interval_s,
-            "opc_status": self._last_opc_status_str,
+            "opc_status": opc_status,
             "captures_count": self.storage_manager.get_total_files_in_dir(),
         }
 
