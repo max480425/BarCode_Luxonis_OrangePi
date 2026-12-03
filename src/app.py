@@ -4,6 +4,7 @@ import logging
 import os
 import signal
 import sys
+import time
 
 # Ograniczenie wielowątkowości BLAS/OpenMP zanim załadują się numpy / OpenCV,
 # aby zapobiec rozrostowi pul wątków i przeciążeniu CPU na ARM64 (Orange Pi 5).
@@ -15,6 +16,18 @@ for _env_key in (
     "NUMEXPR_NUM_THREADS",
 ):
     os.environ.setdefault(_env_key, "1")
+
+
+def configure_host_timezone(localtime_path: str = "/etc/localtime") -> None:
+    """Gdy kontener dziedziczy strefę hosta (/etc/localtime), usuwa TZ z obrazu i przeładowuje tzset()."""
+    tz_val = os.environ.get("TZ", "").strip()
+    if tz_val in (":/etc/localtime", "/etc/localtime", "HOST") and os.path.exists(localtime_path):
+        os.environ.pop("TZ", None)
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+configure_host_timezone()
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication

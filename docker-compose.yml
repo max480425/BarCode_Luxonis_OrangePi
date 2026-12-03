@@ -19,6 +19,7 @@ services:
     privileged: true
     volumes:
       - /dev:/dev
+      - /etc/localtime:/etc/localtime:ro
       - ./src:/app/src
       - ./tests:/app/tests
       - ./data:/app/data
@@ -35,7 +36,8 @@ services:
     #   - 'c 81:* rmw'    # V4L2 (/dev/video* dla Logitech C922)
 
     environment:
-      - TZ=Europe/Warsaw
+      # Dziedziczy strefę czasową bezpośrednio z hosta Orange Pi (/etc/localtime zamontowane powyżej)
+      - TZ=:/etc/localtime
       - GUI_MODE=novnc
       - NOVNC_RES=1600x960x24
       - NOVNC_PORT=6080

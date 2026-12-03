@@ -283,6 +283,24 @@ def test_novnc_host_isolation_selection():
     print("[OK] Wybór adresu noVNC poprawnie omija drugi port OPC UA (192.168.4.25).")
 
 
+def test_host_timezone_override():
+    from src.app import configure_host_timezone
+
+    with tempfile.TemporaryDirectory() as tmp:
+        fake_lt = Path(tmp) / "localtime"
+        fake_lt.write_bytes(b"TZif2")
+
+        with patch.dict(os.environ, {"TZ": ":/etc/localtime"}, clear=False):
+            configure_host_timezone(localtime_path=str(fake_lt))
+            assert "TZ" not in os.environ
+
+        with patch.dict(os.environ, {"TZ": "Europe/Warsaw"}, clear=False):
+            configure_host_timezone(localtime_path=str(fake_lt))
+            assert os.environ.get("TZ") == "Europe/Warsaw"
+
+    print("[OK] Konfiguracja strefy czasowej z hosta (/etc/localtime) działa poprawnie.")
+
+
 if __name__ == "__main__":
     test_storage_manager_nested_config_path()
     test_mainwindow_snapshot_and_scan_finished_fixes()
@@ -290,4 +308,5 @@ if __name__ == "__main__":
     test_linux_v4l2_exposure_calculation()
     test_opc_ua_host_configuration_and_env_override()
     test_novnc_host_isolation_selection()
+    test_host_timezone_override()
     print("\n=== WSZYSTKIE TESTY NAPRAW I PRZENOŚNOŚCI ZAKOŃCZONE SUKCESEM! ===")
