@@ -156,9 +156,62 @@ def test_storage_manager(tmp_path: Path):
     print("[OK] StorageManager poprawnie zapisał konfigurację i zrzuty PNG.")
 
 
+def test_barcode_candidate_prioritizes_stripes_over_text_and_respects_budget():
+    """Weryfikuje wybór paska kodu nad napisami logo oraz przestrzeganie budżetu czasowego fallbacku."""
+    import time
+
+    engine = BarcodeEngine(roi_normalized=(0.15, 0.15, 0.85, 0.85), max_fallback_ms=200.0)
+    frame = np.full((1080, 1920, 3), (32, 58, 36), dtype=np.uint8)
+
+    # Silny dystraktor w górnej części ROI: metaliczna krawędź + duży biały napis (a'la "Carlsberg")
+    cv2.rectangle(frame, (480, 210), (1220, 238), (225, 225, 225), -1)
+    cv2.putText(frame, "CARLSBERG", (490, 345), cv2.FONT_HERSHEY_SIMPLEX, 3.1, (245, 245, 245), 9, cv2.LINE_AA)
+
+    # Prawdziwy kod EAN-13 w dolnej części ROI, lekko rozmyty i o niższym kontraście niż logo
+    bc = zxingcpp.create_barcode("5740600981235", zxingcpp.BarcodeFormat.EAN13)
+    bc_img = np.array(bc.to_image(), dtype=np.uint8)
+    if bc_img.ndim == 2:
+        bc_img = cv2.cvtColor(bc_img, cv2.COLOR_GRAY2BGR)
+    bc_scaled = cv2.resize(bc_img, (240, 86), interpolation=cv2.INTER_AREA)
+    bc_scaled = np.clip(bc_scaled.astype(np.float32) * 0.55 + 45.0, 0, 255).astype(np.uint8)
+    bc_scaled = cv2.GaussianBlur(bc_scaled, (3, 3), 0.7)
+
+    bx1, by1, bx2, by2 = 760, 585, 1000, 671
+    frame[by1:by2, bx1:bx2] = bc_scaled
+
+    h, w = frame.shape[:2]
+    rx1, ry1, rx2, ry2 = (int(0.15 * w), int(0.15 * h), int(0.85 * w), int(0.85 * h))
+    gray_roi = cv2.cvtColor(frame[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2GRAY)
+
+    candidates = engine._find_barcode_candidates(gray_roi, rx1, ry1, max_candidates=3)
+    assert len(candidates) >= 1, "Silnik powinien znaleźć przynajmniej jednego kandydata w ROI"
+    top_x1, top_y1, top_x2, top_y2 = candidates[0].rect_full
+    top_cx = (top_x1 + top_x2) * 0.5
+    top_cy = (top_y1 + top_y2) * 0.5
+    assert (bx1 - 40) <= top_cx <= (bx2 + 40) and (by1 - 40) <= top_cy <= (by2 + 40), (
+        f"Kandydat #1 powinien wskazywać kod kreskowy ({bx1},{by1})-({bx2},{by2}), "
+        f"a wskazał {candidates[0].rect_full} zamiast logo!"
+    )
+
+    res = engine.detect(frame)
+    decoded = [b.text for b in res.barcodes]
+    assert "5740600981235" in decoded, f"Oczekiwano odczytu 5740600981235 obok napisu CARLSBERG, otrzymano: {decoded}"
+
+    # Klatka tylko z napisem (bez kodu) musi szybko zakończyć fallback zamiast blokować wątek na 2-3s
+    distractor_only = frame.copy()
+    distractor_only[by1:by2, bx1:bx2] = (32, 58, 36)
+    t0 = time.perf_counter()
+    res_miss = engine.detect(distractor_only)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert not res_miss.barcodes
+    assert elapsed_ms < 1200.0, f"Analiza nietrafionej klatki trwała zbyt długo: {elapsed_ms:.1f} ms"
+    print(f"[OK] Priorytet pasków kodu nad napisem i limit czasu fallbacku zaliczone ({elapsed_ms:.1f} ms).")
+
+
 if __name__ == "__main__":
     test_barcode_engine_and_zxing_decoding()
     test_batch_manager_logic()
     test_storage_manager(Path("./temp_test_captures"))
+    test_barcode_candidate_prioritizes_stripes_over_text_and_respects_budget()
     shutil.rmtree("./temp_test_captures", ignore_errors=True)
     print("\n=== WSZYSTKIE TESTY ZAKOŃCZONE SUKCESEM! ===")

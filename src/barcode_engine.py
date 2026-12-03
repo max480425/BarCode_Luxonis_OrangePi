@@ -50,10 +50,20 @@ class BarcodeEngine:
     wzbogacony o 1D dekonwolucję Wienera (FFT) kompensującą nieostrość optyczną obiektywu Fixed Focus.
     """
 
-    def __init__(self, roi_normalized: Tuple[float, float, float, float] = (0.1, 0.2, 0.9, 0.8)):
+    def __init__(
+        self,
+        roi_normalized: Tuple[float, float, float, float] = (0.1, 0.2, 0.9, 0.8),
+        max_fallback_ms: float = 650.0,
+    ):
         self.roi_normalized = self._validate_roi(roi_normalized)
+        self.max_fallback_ms = max(100.0, float(max_fallback_ms))
         self._scan_counter = 0
         self._clahe = cv2.createCLAHE(clipLimit=3.5, tileGridSize=(8, 8))
+        # Zapobiegamy tworzeniu zagnieżdżonych pul wątków OpenCV wewnątrz wątków roboczych
+        try:
+            cv2.setNumThreads(1)
+        except Exception:
+            pass
 
     def _validate_roi(self, roi: Tuple[float, float, float, float]) -> Tuple[float, float, float, float]:
         x1, y1, x2, y2 = roi
@@ -202,16 +212,65 @@ class BarcodeEngine:
             ))
         return items
 
+    @staticmethod
+    def _measure_stripe_metrics(sub_gray: np.ndarray, orient: str) -> Tuple[int, float]:
+        """
+        Mierzy gęstość przejść pasków (1D) oraz korelację równoległych przekrojów.
+        Prawdziwy kod kreskowy ma wiele naprzemiennych pasków i wysoką spójność wzdłuż linii;
+        napisy/logo (np. tekst na puszce) mają niską korelację między sąsiednimi liniami.
+        """
+        sh, sw = sub_gray.shape[:2]
+        if sh < 12 or sw < 12:
+            return 0, 0.0
+
+        slices = []
+        max_crossings = 0
+        for frac in (0.30, 0.42, 0.50, 0.58, 0.70):
+            if orient == "H":
+                c0 = max(0, int(sw * frac) - 2)
+                c1 = min(sw, int(sw * frac) + 3)
+                sl = sub_gray[:, c0:c1].mean(axis=1).astype(np.float32)
+            else:
+                r0 = max(0, int(sh * frac) - 2)
+                r1 = min(sh, int(sh * frac) + 3)
+                sl = sub_gray[r0:r1, :].mean(axis=0).astype(np.float32)
+            slices.append(sl)
+
+            dyn = float(np.percentile(sl, 95) - np.percentile(sl, 5))
+            if dyn < 12.0:
+                continue
+            win = max(9, (len(sl) // 6) | 1)
+            loc_mean = cv2.blur(sl.reshape(-1, 1), (1, win)).ravel()
+            cr = int(np.sum((sl[:-1] < loc_mean[:-1] - 2.0) != (sl[1:] < loc_mean[1:] - 2.0)))
+            if cr > max_crossings:
+                max_crossings = cr
+
+        corrs = []
+        for idx_a, idx_b in ((1, 2), (2, 3), (0, 4)):
+            sa, sb = slices[idx_a], slices[idx_b]
+            if sa.std() > 2.0 and sb.std() > 2.0:
+                corr_val = float(np.corrcoef(sa, sb)[0, 1])
+                if np.isfinite(corr_val):
+                    corrs.append(corr_val)
+
+        if corrs:
+            corrs.sort(reverse=True)
+            barcode_corr = max(0.05, float(np.mean(corrs[:2])))
+        else:
+            barcode_corr = 0.1
+        return max_crossings, barcode_corr
+
     def _find_barcode_candidates(
         self,
         gray_roi: np.ndarray,
         rx1: int,
-        ry1: int
+        ry1: int,
+        max_candidates: int = 3
     ) -> List[CandidateBox]:
         """
-        Wyszukuje w wycinku ROI obszary o silnej kierunkowej strukturze paskowej (kandydaty na kod 1D).
-        Gradienty Sobela obliczane są w pełnej rozdzielczości 1.0x (aby paski o szerokości 1.5-2.0 px z 80 cm
-        nie znikały przez aliasing Nyquista), a następnie mapa energii jest redukowana do szybkiej morfologii.
+        Wyszukuje w wycinku ROI obszary o silnej okresowej strukturze paskowej (kandydaty na kod 1D).
+        Odcina pojedyncze odblaski metaliczne przed normalizacją i premiuje spójne paski kodu kreskowego
+        nad kontrastowe napisy/logo na puszkach.
         """
         h, w = gray_roi.shape[:2]
         if h < 60 or w < 60:
@@ -228,73 +287,147 @@ class BarcodeEngine:
             gx, gy = gx_full, gy_full
 
         raw_candidates: List[CandidateBox] = []
-        min_dim = max(12, int(55 * scale))
-        min_area = max(200, int(4200 * (scale ** 2)))
+        seen_rects: List[Tuple[int, int, int, int]] = []
+        min_dim = max(12, int(45 * scale))
+        min_area = max(200, int(2500 * (scale ** 2)))
         max_area = int(650000 * (scale ** 2))
         inv_s = 1.0 / scale
 
-        kw_long = max(9, int(52 * scale) | 1)
-        kw_short = max(3, int(20 * scale) | 1)
+        kw_long = max(9, int(30 * scale) | 1)
+        kw_short = max(3, int(6 * scale) | 1)
+        open_dim = max(3, int(14 * scale) | 1)
+        open_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (open_dim, open_dim))
 
         for orient, diff, ksize in [
             ("H", np.maximum(0, gy - gx), (kw_short, kw_long)),
             ("V", np.maximum(0, gx - gy), (kw_long, kw_short)),
         ]:
-            diff_u8 = cv2.normalize(diff, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-            blur = cv2.blur(diff_u8, (5, 5))
-            thr_val = max(35.0, float(np.percentile(blur, 95)))
-            _, thresh = cv2.threshold(blur, thr_val, 255, cv2.THRESH_BINARY)
+            hi = max(float(np.percentile(diff, 99.6)), float(diff.max()) * 0.35)
+            if hi < 1e-3:
+                continue
+            diff_u8 = np.clip(diff / hi * 255.0, 0, 255).astype(np.uint8)
+            blur = cv2.blur(diff_u8, (3, 3))
             kernel = cv2.getStructuringElement(cv2.MORPH_RECT, ksize)
-            closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
-            closed = cv2.erode(closed, None, iterations=1)
-            closed = cv2.dilate(closed, None, iterations=1)
 
-            cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            for c in cnts:
-                x, y, cw, ch = cv2.boundingRect(c)
-                if cw < min_dim or ch < min_dim:
-                    continue
-                area = cw * ch
-                if not (min_area <= area <= max_area):
-                    continue
-                ar = cw / float(ch)
-                if not (0.28 <= ar <= 3.5):
-                    continue
-                extent = cv2.contourArea(c) / float(area)
-                if extent < 0.42:
-                    continue
+            for pct, cap_thr in ((94, 160.0), (88, 65.0)):
+                thr_val = max(25.0, min(float(np.percentile(blur, pct)), cap_thr))
+                _, thresh = cv2.threshold(blur, thr_val, 255, cv2.THRESH_BINARY)
+                closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
+                closed = cv2.morphologyEx(closed, cv2.MORPH_OPEN, open_kernel)
 
-                sub_gx = float(gx[y:y + ch, x:x + cw].mean())
-                sub_gy = float(gy[y:y + ch, x:x + cw].mean())
-                dom_grad = sub_gy if orient == "H" else sub_gx
-                orth_grad = sub_gx if orient == "H" else sub_gy
-                ratio = dom_grad / (orth_grad + 1e-5)
+                cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                for c in cnts:
+                    x, y, cw, ch = cv2.boundingRect(c)
+                    if cw < min_dim or ch < min_dim:
+                        continue
+                    area = cw * ch
+                    if not (min_area <= area <= max_area):
+                        continue
+                    ar = cw / float(ch)
+                    if not (0.25 <= ar <= 3.8):
+                        continue
+                    extent = cv2.contourArea(c) / float(area)
+                    if extent < 0.40:
+                        continue
 
-                if ratio > 1.45 and dom_grad > 12.0:
+                    sub_gx = float(gx[y:y + ch, x:x + cw].mean())
+                    sub_gy = float(gy[y:y + ch, x:x + cw].mean())
+                    dom_grad = sub_gy if orient == "H" else sub_gx
+                    orth_grad = sub_gx if orient == "H" else sub_gy
+                    ratio = dom_grad / (orth_grad + 1e-5)
+                    if ratio <= 1.4 or dom_grad <= 6.0:
+                        continue
+
                     cx1 = int(x * inv_s)
                     cy1 = int(y * inv_s)
                     cx2 = min(w, int((x + cw) * inv_s))
                     cy2 = min(h, int((y + ch) * inv_s))
-                    sub_full = gray_roi[cy1:cy2, cx1:cx2]
-                    c_bright = float(sub_full.mean()) if sub_full.size > 0 else 0.0
-                    if sub_full.size > 0:
-                        sub_norm = cv2.normalize(sub_full, None, 0, 255, cv2.NORM_MINMAX)
-                        sub_den = cv2.GaussianBlur(sub_norm, (5, 5), 1.2)
-                        c_sharp = float(cv2.Laplacian(sub_den, cv2.CV_64F).var())
-                    else:
-                        c_sharp = 0.0
 
+                    is_dup = False
+                    cand_area_full = max(1, (cx2 - cx1) * (cy2 - cy1))
+                    for ox1, oy1, ox2, oy2 in seen_rects:
+                        ix1, iy1 = max(cx1, ox1), max(cy1, oy1)
+                        ix2, iy2 = min(cx2, ox2), min(cy2, oy2)
+                        if ix2 > ix1 and iy2 > iy1:
+                            inter = (ix2 - ix1) * (iy2 - iy1)
+                            other_area = max(1, (ox2 - ox1) * (oy2 - oy1))
+                            if inter / float(min(cand_area_full, other_area)) > 0.60:
+                                is_dup = True
+                                break
+                    if is_dup:
+                        continue
+
+                    sub_full = gray_roi[cy1:cy2, cx1:cx2]
+                    if sub_full.size == 0:
+                        continue
+                    max_crossings, barcode_corr = self._measure_stripe_metrics(sub_full, orient)
+
+                    c_bright = float(sub_full.mean())
+                    sub_norm = cv2.normalize(sub_full, None, 0, 255, cv2.NORM_MINMAX)
+                    sub_den = cv2.GaussianBlur(sub_norm, (5, 5), 1.2)
+                    c_sharp = float(cv2.Laplacian(sub_den, cv2.CV_64F).var())
+
+                    stripe_factor = max(1.0, float(max_crossings)) ** 1.2
+                    corr_mult = max(0.1, barcode_corr) ** 2.2
+                    score = float(stripe_factor * corr_mult * min(ratio, 6.0) * extent * (dom_grad ** 0.35))
+
+                    seen_rects.append((cx1, cy1, cx2, cy2))
                     raw_candidates.append(CandidateBox(
                         rect_roi=(cx1, cy1, cx2, cy2),
                         rect_full=(cx1 + rx1, cy1 + ry1, cx2 + rx1, cy2 + ry1),
                         orientation=orient,
-                        score=float(ratio * extent * dom_grad),
+                        score=score,
                         brightness=c_bright,
                         sharpness=c_sharp
                     ))
 
         raw_candidates.sort(key=lambda c: c.score, reverse=True)
-        return raw_candidates[:3]
+        return raw_candidates[:max(1, int(max_candidates))]
+
+    def _enhance_and_read_fast(
+        self,
+        sub_gray: np.ndarray,
+        offset_x: int,
+        offset_y: int,
+        rx1: int,
+        ry1: int,
+        deadline: Optional[float] = None,
+    ) -> List[BarcodeItem]:
+        """Szybka próba wzmocnienia (CLAHE + upscaling 2x + Unsharp Mask) przed ciężką dekonwolucją FFT."""
+        if sub_gray.size == 0 or sub_gray.shape[0] < 20 or sub_gray.shape[1] < 20:
+            return []
+
+        norm = cv2.normalize(sub_gray, None, 0, 255, cv2.NORM_MINMAX)
+        norm_clahe = self._clahe.apply(norm)
+
+        variants = [(norm_clahe, 1.0)]
+        if max(sub_gray.shape[:2]) < 950:
+            up2 = cv2.resize(norm_clahe, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            variants.append((up2, 0.5))
+
+        for img, inv_scale in variants:
+            if deadline is not None and time.perf_counter() > deadline:
+                return []
+            blur = cv2.GaussianBlur(img, (0, 0), sigmaX=1.6, sigmaY=1.6)
+            sharp = cv2.addWeighted(img, 2.0, blur, -1.0, 0)
+            for prep in (img, sharp):
+                for binarizer in (zxingcpp.Binarizer.LocalAverage, zxingcpp.Binarizer.GlobalHistogram):
+                    if deadline is not None and time.perf_counter() > deadline:
+                        return []
+                    sub_res = zxingcpp.read_barcodes(
+                        prep,
+                        try_rotate=True,
+                        try_downscale=True,
+                        try_invert=True,
+                        binarizer=binarizer
+                    )
+                    if sub_res:
+                        items = self._convert_zxing_results(
+                            sub_res, offset_x, offset_y, rx1, ry1, scale_x=inv_scale, scale_y=inv_scale
+                        )
+                        if items:
+                            return items
+        return []
 
     def _wiener_deconvolve_and_read(
         self,
@@ -303,7 +436,8 @@ class BarcodeEngine:
         offset_y: int,
         rx1: int,
         ry1: int,
-        orient: str = "V"
+        orient: str = "V",
+        deadline: Optional[float] = None,
     ) -> List[BarcodeItem]:
         """
         Wykonuje 1D dekonwolucję Wienera w dziedzinie częstotliwości (FFT) w poprzek pasków kodu
@@ -317,25 +451,28 @@ class BarcodeEngine:
         work = cv2.rotate(sub_gray, cv2.ROTATE_90_CLOCKWISE) if rot90 else sub_gray
         h, w = work.shape[:2]
 
-        # Dwukrotny upscaling poziomy (aby wąskie moduły ~1.8 px miały ~3.6 px przed dekonwolucją)
+        # Dwukrotny upscaling poziomy (aby wąskie moduły ~1.5-2.0 px miały ~3-4 px przed dekonwolucją)
         w2 = w * 2
         g2 = cv2.resize(work, (w2, h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
-        # Wygładzenie wzdłuż pionowych pasków redukujące szum matrycy i refleksy z aluminium
-        k_vert = 17
-        g2 = cv2.GaussianBlur(g2, (1, k_vert), 0)
+        # Umiarkowane wygładzenie wzdłuż pionowych pasków redukujące szum matrycy bez rozmycia skosu
+        g2 = cv2.GaussianBlur(g2, (1, 11), 0)
 
         F = np.fft.rfft(g2, axis=1)
         freqs = np.fft.rfftfreq(w2)
 
-        for sigma in (1.5, 1.8, 2.1, 2.5, 3.0):
+        for sigma in (1.7, 2.2, 2.8, 1.4):
             H = np.exp(-2.0 * (np.pi ** 2) * (sigma ** 2) * (freqs ** 2))
-            for snr in (0.005, 0.01, 0.02, 0.04):
+            for snr in (0.01, 0.02, 0.005):
+                if deadline is not None and time.perf_counter() > deadline:
+                    return []
                 W = H / (H ** 2 + snr)
                 rec = np.fft.irfft(F * W[None, :], n=w2, axis=1)
                 rec = np.clip(rec, 0, 255).astype(np.uint8)
                 rec = cv2.normalize(rec, None, 0, 255, cv2.NORM_MINMAX)
 
                 for binarizer in (zxingcpp.Binarizer.LocalAverage, zxingcpp.Binarizer.GlobalHistogram):
+                    if deadline is not None and time.perf_counter() > deadline:
+                        return []
                     res = zxingcpp.read_barcodes(
                         rec,
                         try_rotate=False,
@@ -365,6 +502,7 @@ class BarcodeEngine:
         Główna funkcja wykonująca wieloetapową detekcję kodów kreskowych na wycinku ROI.
         """
         t_start = time.perf_counter()
+        fallback_deadline = t_start + (self.max_fallback_ms / 1000.0)
         self._scan_counter += 1
         scan_id = self._scan_counter
 
@@ -398,62 +536,59 @@ class BarcodeEngine:
         )
         items = self._convert_zxing_results(raw_results, 0, 0, rx1, ry1)
 
-        # ETAP 2: Lokalizacja kandydatów paskowych + Dekonwolucja Wienera FFT oraz Unsharp Mask
+        # ETAP 2: Lokalizacja kandydatów paskowych + szybkie wzmocnienie + Dekonwolucja Wienera FFT
         candidates: List[CandidateBox] = []
         if not items:
-            candidates = self._find_barcode_candidates(gray, rx1, ry1)
+            all_candidates = self._find_barcode_candidates(gray, rx1, ry1, max_candidates=4)
+            candidates = all_candidates[:3]
             h_roi, w_roi = gray.shape[:2]
 
-            for cand in candidates:
+            padded_subs = []
+            for cand in all_candidates:
                 cx1, cy1, cx2, cy2 = cand.rect_roi
-                pad_x = max(90, int((cx2 - cx1) * 0.65))
-                pad_y = max(90, int((cy2 - cy1) * 0.65))
+                pad_x = max(70, int((cx2 - cx1) * 0.55))
+                pad_y = max(70, int((cy2 - cy1) * 0.55))
                 px1 = max(0, cx1 - pad_x)
                 py1 = max(0, cy1 - pad_y)
                 px2 = min(w_roi, cx2 + pad_x)
                 py2 = min(h_roi, cy2 + pad_y)
-
                 sub = gray[py1:py2, px1:px2]
-                if sub.size == 0:
-                    continue
+                if sub.size > 0:
+                    padded_subs.append((cand, sub, px1, py1))
 
-                # 2A. 1D Dekonwolucja Wienera (FFT) — odzyskuje kody rozmyte przez obiektyw Fixed Focus
-                wiener_items = self._wiener_deconvolve_and_read(sub, px1, py1, rx1, ry1, orient=cand.orientation)
-                if wiener_items:
-                    items.extend(wiener_items)
+            # 2A. Najpierw ultraszybkie wzmocnienie CLAHE + upscaling 2x + Unsharp na wszystkich top kandydatach
+            for _cand, sub, px1, py1 in padded_subs:
+                fast_items = self._enhance_and_read_fast(sub, px1, py1, rx1, ry1, deadline=fallback_deadline)
+                if fast_items:
+                    items.extend(fast_items)
                     break
 
-                # 2B. Klasyczne wyostrzanie Unsharp Mask + CLAHE
-                norm = cv2.normalize(sub, None, 0, 255, cv2.NORM_MINMAX)
-                norm_clahe = self._clahe.apply(norm)
-                blur = cv2.GaussianBlur(norm_clahe, (0, 0), sigmaX=2.0, sigmaY=2.0)
-                sharp = cv2.addWeighted(norm_clahe, 2.2, blur, -1.2, 0)
-
-                for binarizer in (zxingcpp.Binarizer.LocalAverage, zxingcpp.Binarizer.GlobalHistogram):
-                    sub_res = zxingcpp.read_barcodes(
-                        sharp,
-                        try_rotate=True,
-                        try_downscale=True,
-                        try_invert=True,
-                        binarizer=binarizer
-                    )
-                    if sub_res:
-                        items.extend(self._convert_zxing_results(sub_res, px1, py1, rx1, ry1))
+            # 2B. Jeśli szybka ścieżka nie odczytała, 1D Dekonwolucja Wienera FFT z budżetem czasowym
+            if not items:
+                for cand, sub, px1, py1 in padded_subs:
+                    if time.perf_counter() > fallback_deadline:
                         break
-                if items:
-                    break
-
-            # 2C. Jeśli użytkownik zaznaczył ciasne ROI bezpośrednio wokół kodu (np. < 900x900 px),
-            # uruchom dekonwolucję Wienera bezpośrednio na całym wycinku ROI w obu orientacjach!
-            if not items and max(h_roi, w_roi) < 950:
-                for orient in ("V", "H"):
-                    wiener_items = self._wiener_deconvolve_and_read(gray, 0, 0, rx1, ry1, orient=orient)
+                    wiener_items = self._wiener_deconvolve_and_read(
+                        sub, px1, py1, rx1, ry1, orient=cand.orientation, deadline=fallback_deadline
+                    )
                     if wiener_items:
                         items.extend(wiener_items)
                         break
 
-        # ETAP 3: Jeśli nadal brak odczytu, próba CLAHE + GlobalHistogram na przeskalowanym ROI
-        if not items:
+            # 2C. Jeśli brak kandydatów przy bardzo ciasnym ROI (< 650 px), próba Wienera bezpośrednio na całym ROI
+            if not items and not padded_subs and max(h_roi, w_roi) < 650 and time.perf_counter() < fallback_deadline:
+                for orient in ("V", "H"):
+                    if time.perf_counter() > fallback_deadline:
+                        break
+                    wiener_items = self._wiener_deconvolve_and_read(
+                        gray, 0, 0, rx1, ry1, orient=orient, deadline=fallback_deadline
+                    )
+                    if wiener_items:
+                        items.extend(wiener_items)
+                        break
+
+        # ETAP 3: Jeśli nadal brak odczytu i mieścimy się w budżecie, CLAHE + GlobalHistogram na ROI
+        if not items and time.perf_counter() < fallback_deadline:
             scale_c = 0.6 if max(gray.shape[:2]) > 1400 else 1.0
             gray_scaled = cv2.resize(gray, (0, 0), fx=scale_c, fy=scale_c, interpolation=cv2.INTER_AREA) if scale_c != 1.0 else gray
             clahe_gray = self._clahe.apply(gray_scaled)

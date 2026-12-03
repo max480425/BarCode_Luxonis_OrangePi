@@ -19,6 +19,8 @@ services:
     privileged: true
     volumes:
       - /dev:/dev
+      - ./src:/app/src
+      - ./tests:/app/tests
       - ./data:/app/data
       - ./captures:/app/captures
 
@@ -52,4 +54,8 @@ services:
       - OPC_UA_HOST=192.168.4.25
       - OPC_UA_PORT=4840
       - OPENBLAS_CORETYPE=ARMV8
+      - OPENBLAS_NUM_THREADS=1
+      - OMP_NUM_THREADS=1
+      - MKL_NUM_THREADS=1
+      - NUMEXPR_NUM_THREADS=1
       - QT_X11_NO_MITSHM=1

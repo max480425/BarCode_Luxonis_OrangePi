@@ -4,6 +4,7 @@ import sys
 from typing import Dict, List, Optional, Tuple
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
@@ -31,6 +32,7 @@ class CameraControls(QWidget):
     camera_source_changed = Signal(object)              # CameraDeviceInfo
     refresh_cameras_requested = Signal()                # Żądanie odświeżenia listy kamer
     exposure_changed = Signal(int, int, bool)          # (exposure_us, iso, auto_exposure)
+    usb_focus_changed = Signal(bool, int)              # (autofocus, focus_val 0..255)
     interval_changed = Signal(float)                    # interval in seconds
     trigger_detection_requested = Signal()              # manual scan request
     roi_inputs_changed = Signal(float, float, float, float)  # (x1, y1, x2, y2) in 0.0 - 1.0
@@ -44,6 +46,8 @@ class CameraControls(QWidget):
         initial_auto_exp: bool = True,
         initial_interval_s: float = 1.0,
         initial_roi: Tuple[float, float, float, float] = (0.1, 0.2, 0.9, 0.8),
+        initial_usb_autofocus: bool = True,
+        initial_usb_focus: int = 0,
         parent: Optional[QWidget] = None
     ):
         super().__init__(parent)
@@ -52,6 +56,8 @@ class CameraControls(QWidget):
         self.exposure_us = initial_exp_us
         self.iso = initial_iso
         self.auto_exp = initial_auto_exp
+        self.usb_autofocus = bool(initial_usb_autofocus)
+        self.usb_focus = max(0, min(255, int(initial_usb_focus)))
         self.interval_s = initial_interval_s
         self.roi = initial_roi
 
@@ -229,6 +235,43 @@ class CameraControls(QWidget):
 
         exp_layout.addWidget(self.iso_container)
 
+        # Ręczna ostrość (Focus) dla kamer USB UVC (np. Logitech C922 na linii puszkarskiej)
+        self.usb_focus_container = QWidget()
+        focus_layout = QHBoxLayout(self.usb_focus_container)
+        focus_layout.setContentsMargins(0, 0, 0, 0)
+        focus_layout.setSpacing(8)
+
+        self.chk_usb_autofocus = QCheckBox("Auto Focus (USB)")
+        self.chk_usb_autofocus.setChecked(self.usb_autofocus)
+        self.chk_usb_autofocus.setMinimumHeight(24)
+        self.chk_usb_autofocus.setToolTip(
+            "Odznacz na linii produkcyjnej i ustaw stałą ostrość suwakiem (zapobiega pompowaniu ostrości w C922)."
+        )
+        self.chk_usb_autofocus.toggled.connect(self._on_usb_autofocus_toggled)
+        focus_layout.addWidget(self.chk_usb_autofocus)
+
+        self.slider_usb_focus = QSlider(Qt.Orientation.Horizontal)
+        self.slider_usb_focus.setRange(0, 255)
+        self.slider_usb_focus.setSingleStep(5)
+        self.slider_usb_focus.setValue(self.usb_focus)
+        self.slider_usb_focus.setMinimumHeight(22)
+        self.slider_usb_focus.setEnabled(not self.usb_autofocus)
+        self.slider_usb_focus.valueChanged.connect(self._on_slider_usb_focus_changed)
+        focus_layout.addWidget(self.slider_usb_focus, stretch=1)
+
+        self.spin_usb_focus = QSpinBox()
+        self.spin_usb_focus.setRange(0, 255)
+        self.spin_usb_focus.setSingleStep(5)
+        self.spin_usb_focus.setValue(self.usb_focus)
+        self.spin_usb_focus.setMinimumWidth(86)
+        self.spin_usb_focus.setMinimumHeight(26)
+        self.spin_usb_focus.setEnabled(not self.usb_autofocus)
+        self.spin_usb_focus.valueChanged.connect(self._on_spin_usb_focus_changed)
+        focus_layout.addWidget(self.spin_usb_focus)
+
+        self._update_usb_focus_ui()
+        exp_layout.addWidget(self.usb_focus_container)
+
         self.slider_exp.setEnabled(not self.auto_exp)
         self.spin_exp.setEnabled(not self.auto_exp)
         self._update_preset_highlights()
@@ -355,7 +398,8 @@ class CameraControls(QWidget):
     def _update_camera_mode_ui(self, dev: CameraDeviceInfo) -> None:
         """Dostosowuje kontrolki do typu wybranej kamery (Luxonis vs USB)."""
         is_luxonis = (dev.device_type == "luxonis")
-        self.iso_container.setEnabled(is_luxonis)
+        self.iso_container.setEnabled(is_luxonis or (not self.auto_exp))
+        self.usb_focus_container.setVisible(not is_luxonis)
         if is_luxonis:
             self.lbl_camera_desc.setText(f"Przemysłowa OAK-1 (DepthAI, MxID: {dev.mxid or 'Auto'})")
             self.lbl_iso_title.setText("Czułość ISO (IMX378):")
@@ -366,8 +410,8 @@ class CameraControls(QWidget):
                 self.lbl_camera_desc.setText(f"{dev.name} (V4L2 / OpenCV: {backend_lbl})")
             else:
                 self.lbl_camera_desc.setText(f"{dev.name} (DirectShow / OpenCV #{dev.index})")
-            self.lbl_iso_title.setText("Czułość ISO (tylko OAK-1):")
-            self.lbl_iso_title.setStyleSheet("color: #6d7681;")
+            self.lbl_iso_title.setText("Czułość ISO / Gain (USB):")
+            self.lbl_iso_title.setStyleSheet("color: #e0e0e0;" if not self.auto_exp else "color: #6d7681;")
 
     def _on_camera_combo_changed(self, index: int) -> None:
         if self._block_signals or index < 0:
@@ -436,6 +480,26 @@ class CameraControls(QWidget):
         self._update_preset_highlights()
         self._emit_exposure()
 
+    def apply_exposure_from_external(self, auto_exp: bool, exposure_us: int) -> None:
+        """Aktualizuje kontrolki ekspozycji z zewnętrznego źródła (np. OPC UA / Ignition) bez pętli sygnałów."""
+        clamped_us = max(50, min(33000, int(exposure_us)))
+        self._block_signals = True
+        try:
+            self.auto_exp = bool(auto_exp)
+            self.exposure_us = clamped_us
+            self.radio_auto.setChecked(self.auto_exp)
+            self.radio_manual.setChecked(not self.auto_exp)
+            self.spin_exp.setValue(clamped_us)
+            self.slider_exp.setValue(clamped_us)
+            self.slider_exp.setEnabled(not self.auto_exp)
+            self.spin_exp.setEnabled(not self.auto_exp)
+            dev = self.get_selected_camera()
+            if dev is not None:
+                self._update_camera_mode_ui(dev)
+        finally:
+            self._block_signals = False
+        self._update_preset_highlights()
+
     def _on_slider_exp_changed(self, val: int) -> None:
         if self._block_signals:
             return
@@ -480,8 +544,46 @@ class CameraControls(QWidget):
         self.auto_exp = self.radio_auto.isChecked()
         self.slider_exp.setEnabled(not self.auto_exp)
         self.spin_exp.setEnabled(not self.auto_exp)
+        dev = self.get_selected_camera()
+        if dev is not None:
+            self._update_camera_mode_ui(dev)
         self._update_preset_highlights()
         self._emit_exposure()
+
+    def _update_usb_focus_ui(self) -> None:
+        if self.usb_autofocus:
+            self.chk_usb_autofocus.setText("Auto Focus (USB): WŁ.")
+            self.chk_usb_autofocus.setStyleSheet("color: #00ddff; font-weight: bold;")
+        else:
+            self.chk_usb_autofocus.setText("Auto Focus (USB): WYŁ.")
+            self.chk_usb_autofocus.setStyleSheet("color: #e8eef4; font-weight: normal;")
+        self.slider_usb_focus.setEnabled(not self.usb_autofocus)
+        self.spin_usb_focus.setEnabled(not self.usb_autofocus)
+
+    def _on_usb_autofocus_toggled(self, checked: bool) -> None:
+        if self._block_signals:
+            return
+        self.usb_autofocus = bool(checked)
+        self._update_usb_focus_ui()
+        self.usb_focus_changed.emit(self.usb_autofocus, self.usb_focus)
+
+    def _on_slider_usb_focus_changed(self, val: int) -> None:
+        if self._block_signals:
+            return
+        self._block_signals = True
+        self.usb_focus = val
+        self.spin_usb_focus.setValue(val)
+        self._block_signals = False
+        self.usb_focus_changed.emit(self.usb_autofocus, self.usb_focus)
+
+    def _on_spin_usb_focus_changed(self, val: int) -> None:
+        if self._block_signals:
+            return
+        self._block_signals = True
+        self.usb_focus = val
+        self.slider_usb_focus.setValue(val)
+        self._block_signals = False
+        self.usb_focus_changed.emit(self.usb_autofocus, self.usb_focus)
 
     def _on_interval_changed(self) -> None:
         val = self.combo_interval.currentData()

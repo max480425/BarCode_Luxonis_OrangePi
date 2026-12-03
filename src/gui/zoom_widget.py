@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Optional
 import cv2
 import numpy as np
@@ -30,10 +31,13 @@ class ZoomWidget(QWidget):
         self._crop_shape = (0, 0)
         self._brightness: float = 0.0
         self._sharpness: float = 0.0
+        self._last_metrics_ts: float = 0.0
         self._target_label: str = "Środek ROI"
+        self._font_placeholder = QFont("Segoe UI", 9)
+        self._font_badge = QFont("Segoe UI", 8, QFont.Weight.Bold)
 
     def update_zoom_frame(self, crop_bgr: Optional[np.ndarray], target_label: str = "Środek ROI") -> None:
-        """Aktualizacja wycinka 1:1 oraz obliczenie wskaźnika ostrości i jasności."""
+        """Aktualizacja wycinka 1:1 oraz okresowe obliczenie wskaźnika ostrości i jasności."""
         self._target_label = target_label
         if crop_bgr is None or crop_bgr.size == 0:
             self._image = None
@@ -43,11 +47,14 @@ class ZoomWidget(QWidget):
         h, w, ch = crop_bgr.shape
         self._crop_shape = (w, h)
 
-        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-        self._brightness = float(gray.mean())
-        norm = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
-        den = cv2.GaussianBlur(norm, (5, 5), 1.2)
-        self._sharpness = float(cv2.Laplacian(den, cv2.CV_64F).var())
+        now_mono = time.monotonic()
+        if (now_mono - self._last_metrics_ts) >= 0.20:
+            self._last_metrics_ts = now_mono
+            gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+            self._brightness = float(gray.mean())
+            norm = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
+            den = cv2.GaussianBlur(norm, (5, 5), 1.2)
+            self._sharpness = float(cv2.Laplacian(den, cv2.CV_64F).var())
 
         crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
         bytes_per_line = ch * w
@@ -56,7 +63,6 @@ class ZoomWidget(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         # 1. Tło i wycinek 1:1
         if self._image is not None and not self._image.isNull():
@@ -76,8 +82,10 @@ class ZoomWidget(QWidget):
             painter.drawLine(cx, cy - 30, cx, cy + 30)
         else:
             painter.setPen(QColor(100, 100, 100))
-            painter.setFont(QFont("Segoe UI", 9))
+            painter.setFont(self._font_placeholder)
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Brak wycinka 1:1 ROI")
+
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         # 2. Nagłówek na górze
         header_rect = QRect(6, 6, self.width() - 12, 22)
@@ -86,7 +94,7 @@ class ZoomWidget(QWidget):
         painter.drawRoundedRect(header_rect, 4, 4)
 
         painter.setPen(QColor(0, 220, 255))
-        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        painter.setFont(self._font_badge)
         painter.drawText(
             header_rect,
             Qt.AlignmentFlag.AlignCenter,
@@ -111,5 +119,5 @@ class ZoomWidget(QWidget):
                 q_col = QColor(0, 240, 120)
 
             painter.setPen(q_col)
-            painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+            painter.setFont(self._font_badge)
             painter.drawText(footer_rect, Qt.AlignmentFlag.AlignCenter, q_txt)

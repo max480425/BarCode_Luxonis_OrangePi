@@ -355,6 +355,22 @@ class BatchPanel(QWidget):
                 self.combo_autosave_mode.setCurrentIndex(i)
                 break
 
+    def set_autosave_state(self, active: bool, mode: str, emit_signals: bool = False) -> None:
+        """Synchronizuje stan zbierania zdjęć oraz warunek zapisu (np. z OPC UA / Ignition)."""
+        active_bool = bool(active)
+        norm_mode = "detection_only" if str(mode) == "detection_only" else "interval"
+        if not emit_signals:
+            self.btn_autosave.blockSignals(True)
+            self.combo_autosave_mode.blockSignals(True)
+        try:
+            self.btn_autosave.setChecked(active_bool)
+            self._update_autosave_button_style(active_bool)
+            self.set_autosave_mode(norm_mode)
+        finally:
+            if not emit_signals:
+                self.btn_autosave.blockSignals(False)
+                self.combo_autosave_mode.blockSignals(False)
+
     def _on_autosave_mode_combo_changed(self) -> None:
         mode = str(self.combo_autosave_mode.currentData())
         self.auto_save_mode_changed.emit(mode)

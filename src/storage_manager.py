@@ -90,6 +90,8 @@ class StorageManager:
             "exposure_us": 20000,
             "iso": 800,
             "auto_exposure": True,
+            "usb_autofocus": True,
+            "usb_focus": 0,
             "detection_interval_s": 1.0,
             "confirmation_threshold": 5,
             "auto_switch_threshold": 10,

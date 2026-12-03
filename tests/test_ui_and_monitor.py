@@ -404,6 +404,157 @@ def test_roi_and_settings_persist_immediately_without_close():
     print("[OK] Zmiana ROI i parametrów zapisuje się natychmiast do config.json (odporne na twardy restart).")
 
 
+def test_executor_reuse_preview_coalescing_and_usb_focus_persistence():
+    """Weryfikuje trwałą pulę wątków, backpressure podglądu GUI oraz zapis focusa USB."""
+    import numpy as np
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    cam = CameraDeviceInfo("opencv", "opencv:0", "C922 Pro Stream Webcam [USB #0]", index=0)
+    good_frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tp = Path(tmp)
+        storage = StorageManager(output_dir=tp / "captures", config_path=tp / "data" / "config.json")
+        storage.save_config({
+            "opc_ua_enabled": False,
+            "detection_interval_s": 0.0,
+            "usb_autofocus": True,
+            "usb_focus": 25,
+        })
+
+        with patch("src.gui.main_window.enumerate_cameras", return_value=[cam]), \
+             patch.object(CameraWorker, "start", return_value=None), \
+             patch.object(CameraWorker, "stop", return_value=None):
+            win = MainWindow(storage_manager=storage)
+            assert win._detect_executor is not None
+            assert win._snapshot_executor is not None
+
+            # 1. Backpressure podglądu zapobiega kolejkowaniu klatek w GUI
+            worker = win.camera_worker
+            assert worker is not None
+            assert worker._coalesce_preview is True
+            assert worker._try_acquire_preview_slot() is True
+            assert worker._try_acquire_preview_slot() is False, "Druga klatka przed obróbką w GUI powinna zostać zrzucona"
+            worker.notify_preview_processed()
+            assert worker._try_acquire_preview_slot() is True
+
+            # _on_frame_ready automatycznie zwalnia slot w bloku finally
+            win._on_camera_status_changed(True, cam.name, "USB #0", "1280×720")
+            win._on_frame_ready(good_frame, good_frame)
+            assert worker._try_acquire_preview_slot() is True
+            worker.notify_preview_processed()
+
+            # 2. Wielokrotne skany współdzielą pojedynczy trwały wątek BarcodeWorker
+            counts_after_scan = []
+            for _ in range(4):
+                win._on_detection_tick()
+                assert win._is_detecting is True
+                deadline = time.monotonic() + 4.0
+                while win._is_detecting and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(0.01)
+                app.processEvents()
+                assert win._is_detecting is False
+                counts_after_scan.append(threading.active_count())
+
+            barcode_threads = [t for t in threading.enumerate() if t.name.startswith("BarcodeWorker")]
+            assert len(barcode_threads) == 1, f"Oczekiwano dokładnie 1 wątku puli, było: {len(barcode_threads)}"
+            assert counts_after_scan[-1] <= counts_after_scan[0], (
+                f"Wykryto przyrost wątków między kolejnymi skanami: {counts_after_scan}"
+            )
+
+            # 3. Kontrola Auto Focus / Focus USB i zapis do config.json
+            win.camera_controls.chk_usb_autofocus.setChecked(False)
+            win.camera_controls.spin_usb_focus.setValue(42)
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                app.processEvents()
+                loaded = storage.load_config()
+                if loaded.get("usb_autofocus") is False and loaded.get("usb_focus") == 42:
+                    break
+                time.sleep(0.03)
+
+            loaded = storage.load_config()
+            assert loaded["usb_autofocus"] is False
+            assert loaded["usb_focus"] == 42
+            assert worker._pending_focus_update is True
+            assert worker._new_usb_autofocus is False
+            assert worker._new_usb_focus == 42
+
+            win.close()
+            app.processEvents()
+            assert win._detect_executor is None
+            assert win._snapshot_executor is None
+
+    print("[OK] Pula wątków skanera, backpressure podglądu i sterowanie focusem USB działają poprawnie.")
+
+
+def test_mainwindow_opc_exposure_captures_and_sysmon_sync():
+    """Weryfikuje sterowanie ekspozycją i captures z OPC UA oraz synchronizację metryk CPU/RAM."""
+    from unittest.mock import MagicMock
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    cam = CameraDeviceInfo("opencv", "opencv:0", "C922 Pro Stream Webcam [USB #0]", index=0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tp = Path(tmp)
+        storage = StorageManager(output_dir=tp / "captures", config_path=tp / "data" / "config.json")
+        storage.save_config({
+            "opc_ua_enabled": False,
+            "detection_interval_s": 0.0,
+            "auto_exposure": True,
+            "exposure_us": 20000,
+            "auto_save_on_detection": False,
+            "auto_save_mode": "interval",
+        })
+
+        with patch("src.gui.main_window.enumerate_cameras", return_value=[cam]), \
+             patch.object(CameraWorker, "start", return_value=None), \
+             patch.object(CameraWorker, "stop", return_value=None):
+            win = MainWindow(storage_manager=storage)
+            mock_opc = MagicMock()
+            win.opc_server = mock_opc
+
+            # 1. Zdalne przełączenie na Manual i 5.0 ms (5000 µs) z OPC UA
+            win._on_opc_camera_exposure_control(False, 5000)
+            app.processEvents()
+            assert win.camera_controls.auto_exp is False
+            assert win.camera_controls.radio_manual.isChecked() is True
+            assert win.camera_controls.exposure_us == 5000
+            assert win.camera_controls.spin_exp.value() == 5000
+            assert win.camera_worker._new_auto_exposure is False
+            assert win.camera_worker._new_exposure_us == 5000
+            loaded1 = storage.load_config()
+            assert loaded1["auto_exposure"] is False
+            assert loaded1["exposure_us"] == 5000
+
+            # 2. Zdalne włączenie Captures w trybie detection_only
+            win._on_opc_captures_control(True, True)
+            app.processEvents()
+            assert win._auto_save_active is True
+            assert win._auto_save_mode == "detection_only"
+            assert win.batch_panel.btn_autosave.isChecked() is True
+            assert win.batch_panel.combo_autosave_mode.currentData() == "detection_only"
+            loaded2 = storage.load_config()
+            assert loaded2["auto_save_on_detection"] is True
+            assert loaded2["auto_save_mode"] == "detection_only"
+            assert mock_opc.update_captures_state.called
+
+            # 3. Publikacja metryk CPU / RAM do OPC UA podczas odświeżenia monitora zasobów
+            win._refresh_resource_monitor()
+            assert mock_opc.update_system_metrics.called
+            kw = mock_opc.update_system_metrics.call_args.kwargs
+            assert kw["ram_total_mb"] > 0
+            assert kw["process_ram_mb"] > 0
+            assert kw["os_thread_count"] >= 1
+
+            win.opc_server = None
+            win.close()
+            app.processEvents()
+
+    print("[OK] Integracja MainWindow <-> OPC UA (ekspozycja ms, captures detection_only, CPU/RAM) zaliczona!")
+
+
 if __name__ == "__main__":
     test_batch_manager_clear_history()
     test_batch_manager_auto_switch_after_10_identical_codes()
@@ -411,4 +562,6 @@ if __name__ == "__main__":
     test_ui_clear_log_resource_monitor_and_widget_visibility()
     test_usb_disconnect_clears_frame_stops_scanning_and_reconnects()
     test_roi_and_settings_persist_immediately_without_close()
+    test_executor_reuse_preview_coalescing_and_usb_focus_persistence()
+    test_mainwindow_opc_exposure_captures_and_sysmon_sync()
     print("\n=== WSZYSTKIE NOWE TESTY UI I MONITORA ZASOBÓW ZAKOŃCZONE SUKCESEM! ===")

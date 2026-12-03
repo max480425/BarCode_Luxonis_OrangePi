@@ -202,6 +202,8 @@ class CameraWorker(QThread):
         exposure_us: int = 20000,
         iso: int = 100,
         auto_exposure: bool = True,
+        usb_autofocus: bool = True,
+        usb_focus: int = 0,
         parent: Optional[QObject] = None
     ) -> None:
         super().__init__(parent)
@@ -224,6 +226,8 @@ class CameraWorker(QThread):
         self.exposure_us = exposure_us
         self.iso = iso
         self.auto_exposure = auto_exposure
+        self.usb_autofocus = bool(usb_autofocus)
+        self.usb_focus = max(0, min(255, int(usb_focus)))
 
         self._running = False
         self._mutex = QMutex()
@@ -233,6 +237,15 @@ class CameraWorker(QThread):
         self._new_exposure_us = exposure_us
         self._new_iso = iso
         self._new_auto_exposure = auto_exposure
+        self._pending_focus_update = False
+        self._new_usb_autofocus = self.usb_autofocus
+        self._new_usb_focus = self.usb_focus
+
+        # Zrzucanie nadmiarowych klatek podglądu (zapobiega zapychaniu kolejki zdarzeń Qt przy dużym FPS)
+        self._preview_mutex = QMutex()
+        self._coalesce_preview = False
+        self._preview_in_flight = False
+        self._preview_emitted_at = 0.0
 
         # Ostatnia klatka w pamięci
         self._latest_full_frame: Optional[np.ndarray] = None
@@ -269,6 +282,34 @@ class CameraWorker(QThread):
         while self._running and time.monotonic() < deadline:
             time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
 
+    def set_preview_coalescing(self, enabled: bool) -> None:
+        """Włącza tryb zrzucania nadmiarowych klatek podglądu, gdy wątek GUI jeszcze przetwarza poprzednią."""
+        self._preview_mutex.lock()
+        self._coalesce_preview = bool(enabled)
+        self._preview_in_flight = False
+        self._preview_mutex.unlock()
+
+    def notify_preview_processed(self) -> None:
+        """Potwierdza zakończenie przetwarzania klatki podglądu w wątku GUI."""
+        self._preview_mutex.lock()
+        self._preview_in_flight = False
+        self._preview_mutex.unlock()
+
+    def _try_acquire_preview_slot(self) -> bool:
+        """Zwraca True, jeśli wolno wyemitować kolejną klatkę podglądu do kolejki zdarzeń GUI."""
+        self._preview_mutex.lock()
+        try:
+            if not self._coalesce_preview:
+                return True
+            now_mono = time.monotonic()
+            if self._preview_in_flight and (now_mono - self._preview_emitted_at) < 0.40:
+                return False
+            self._preview_in_flight = True
+            self._preview_emitted_at = now_mono
+            return True
+        finally:
+            self._preview_mutex.unlock()
+
     def update_exposure(self, exposure_us: int, iso: int, auto_exposure: bool = False) -> None:
         """Asynchroniczne zlecenie aktualizacji parametrów naświetlania kamery."""
         self._mutex.lock()
@@ -276,6 +317,14 @@ class CameraWorker(QThread):
         self._new_iso = iso
         self._new_auto_exposure = auto_exposure
         self._pending_exposure_update = True
+        self._mutex.unlock()
+
+    def update_usb_focus(self, autofocus: bool, focus_val: int) -> None:
+        """Asynchroniczne zlecenie ustawienia autofokusa lub ręcznej ostrości kamery USB."""
+        self._mutex.lock()
+        self._new_usb_autofocus = bool(autofocus)
+        self._new_usb_focus = max(0, min(255, int(focus_val)))
+        self._pending_focus_update = True
         self._mutex.unlock()
 
     def stop(self) -> None:
@@ -294,7 +343,7 @@ class CameraWorker(QThread):
     # POTOK: KAMERA USB UVC (np. Logitech C922 / C270, DirectShow / V4L2)
     # =========================================================================
     def _apply_opencv_exposure(self, cap: cv2.VideoCapture) -> None:
-        """Sterowanie parametrami ekspozycji kamery USB (DirectShow na Windows / V4L2 na Linuksie)."""
+        """Sterowanie parametrami ekspozycji i wzmocnienia (gain) kamery USB (DirectShow / V4L2)."""
         try:
             if sys.platform.startswith("linux"):
                 if self.auto_exposure:
@@ -304,9 +353,11 @@ class CameraWorker(QThread):
                     cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
                     v4l2_exp = max(1, round(self.exposure_us / 100.0))
                     cap.set(cv2.CAP_PROP_EXPOSURE, float(v4l2_exp))
+                    gain_val = max(0, min(255, int(round((self.iso - 100) / 1500.0 * 255.0))))
+                    cap.set(cv2.CAP_PROP_GAIN, float(gain_val))
                     logger.info(
-                        "Kamera USB V4L2 [%s]: Manual Exp=%d µs -> CAP_PROP_EXPOSURE=%d (x100 µs)",
-                        self.device_name, self.exposure_us, v4l2_exp
+                        "Kamera USB V4L2 [%s]: Manual Exp=%d µs -> CAP_PROP_EXPOSURE=%d, Gain=%d",
+                        self.device_name, self.exposure_us, v4l2_exp, gain_val
                     )
             else:
                 if self.auto_exposure:
@@ -317,12 +368,27 @@ class CameraWorker(QThread):
                     sec = max(1e-6, self.exposure_us / 1_000_000.0)
                     exp_val = max(-13, min(-1, round(math.log2(sec))))
                     cap.set(cv2.CAP_PROP_EXPOSURE, float(exp_val))
+                    gain_val = max(0, min(255, int(round((self.iso - 100) / 1500.0 * 255.0))))
+                    cap.set(cv2.CAP_PROP_GAIN, float(gain_val))
                     logger.info(
-                        "Kamera USB [%s]: Manual Exp=%d µs -> CAP_PROP_EXPOSURE=%.1f",
-                        self.device_name, self.exposure_us, exp_val
+                        "Kamera USB [%s]: Manual Exp=%d µs -> CAP_PROP_EXPOSURE=%.1f, Gain=%d",
+                        self.device_name, self.exposure_us, exp_val, gain_val
                     )
         except Exception as e:
             logger.debug("Sterowanie ekspozycją USB niedostępne w sterowniku: %s", e)
+
+    def _apply_opencv_focus(self, cap: cv2.VideoCapture) -> None:
+        """Sterowanie autofokusem lub ręczną ostrością obiektywu kamery USB (np. Logitech C922)."""
+        try:
+            if self.usb_autofocus:
+                cap.set(cv2.CAP_PROP_AUTOFOCUS, 1)
+                logger.info("Kamera USB [%s]: Auto Focus WŁĄCZONY", self.device_name)
+            else:
+                cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+                cap.set(cv2.CAP_PROP_FOCUS, float(self.usb_focus))
+                logger.info("Kamera USB [%s]: Manual Focus=%d (Autofocus WYŁĄCZONY)", self.device_name, self.usb_focus)
+        except Exception as e:
+            logger.debug("Sterowanie ostrością USB niedostępne w sterowniku: %s", e)
 
     def _resolve_opencv_target(self) -> Optional[Tuple[object, int, str]]:
         """
@@ -430,16 +496,12 @@ class CameraWorker(QThread):
                 except Exception:
                     pass
 
-            try:
-                cap.set(cv2.CAP_PROP_AUTOFOCUS, 1)
-            except Exception:
-                pass
-
             actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-            # Ustawienie początkowej ekspozycji
+            # Ustawienie początkowej ekspozycji i ostrości
             self._apply_opencv_exposure(cap)
+            self._apply_opencv_focus(cap)
 
             fps_start = time.monotonic()
             fps_counter = 0
@@ -450,17 +512,26 @@ class CameraWorker(QThread):
 
             try:
                 while self._running and cap.isOpened():
-                    # Obsługa żądania zmiany ekspozycji z GUI
+                    # Obsługa żądania zmiany ekspozycji / ostrości z GUI
                     self._mutex.lock()
+                    apply_exp = False
+                    apply_focus = False
                     if self._pending_exposure_update:
                         self.exposure_us = self._new_exposure_us
                         self.iso = self._new_iso
                         self.auto_exposure = self._new_auto_exposure
                         self._pending_exposure_update = False
-                        self._mutex.unlock()
+                        apply_exp = True
+                    if self._pending_focus_update:
+                        self.usb_autofocus = self._new_usb_autofocus
+                        self.usb_focus = self._new_usb_focus
+                        self._pending_focus_update = False
+                        apply_focus = True
+                    self._mutex.unlock()
+                    if apply_exp:
                         self._apply_opencv_exposure(cap)
-                    else:
-                        self._mutex.unlock()
+                    if apply_focus:
+                        self._apply_opencv_focus(cap)
 
                     read_t0 = time.monotonic()
                     ret, full_frame = cap.read()
@@ -506,23 +577,25 @@ class CameraWorker(QThread):
                         self.status_changed.emit(True, active_name, f"USB #{active_idx}", f"{actual_w}×{actual_h}")
                         if is_linux and not self.auto_exposure:
                             self._apply_opencv_exposure(cap)
+                        if not self.usb_autofocus:
+                            self._apply_opencv_focus(cap)
 
-                    # Zapis do wewnętrznego bufora
+                    # Zapis do wewnętrznego bufora (zawsze najświeższa klatka dla detektora kodów)
                     self._latest_frame_mutex.lock()
                     self._latest_full_frame = full_frame
                     self._latest_frame_mutex.unlock()
 
-                    # Skalowanie podglądu z zachowaniem proporcji dla płynnego renderowania UI
-                    fh, fw = full_frame.shape[:2]
-                    if fw > 1280:
-                        prev_w = 1280
-                        prev_h = int(round(prev_w * (fh / float(fw))))
-                        preview_frame = cv2.resize(full_frame, (prev_w, prev_h), interpolation=cv2.INTER_LINEAR)
-                    else:
-                        preview_frame = full_frame.copy()
+                    if self._try_acquire_preview_slot():
+                        # Skalowanie podglądu z zachowaniem proporcji wyłącznie gdy GUI jest gotowe na kolejną klatkę
+                        fh, fw = full_frame.shape[:2]
+                        if fw > 1280:
+                            prev_w = 1280
+                            prev_h = int(round(prev_w * (fh / float(fw))))
+                            preview_frame = cv2.resize(full_frame, (prev_w, prev_h), interpolation=cv2.INTER_LINEAR)
+                        else:
+                            preview_frame = full_frame.copy()
 
-                    # Emisja sygnału klatki
-                    self.frame_ready.emit(full_frame, preview_frame)
+                        self.frame_ready.emit(full_frame, preview_frame)
 
                     # Pomiar FPS
                     fps_counter += 1
@@ -678,12 +751,13 @@ class CameraWorker(QThread):
                     self._latest_full_frame = full_frame
                     self._latest_frame_mutex.unlock()
 
-                    fh, fw = full_frame.shape[:2]
-                    prev_w = 1280
-                    prev_h = int(round(prev_w * (fh / float(fw))))
-                    preview_frame = cv2.resize(full_frame, (prev_w, prev_h), interpolation=cv2.INTER_LINEAR)
+                    if self._try_acquire_preview_slot():
+                        fh, fw = full_frame.shape[:2]
+                        prev_w = 1280
+                        prev_h = int(round(prev_w * (fh / float(fw))))
+                        preview_frame = cv2.resize(full_frame, (prev_w, prev_h), interpolation=cv2.INTER_LINEAR)
 
-                    self.frame_ready.emit(full_frame, preview_frame)
+                        self.frame_ready.emit(full_frame, preview_frame)
 
                     fps_counter += 1
                     elapsed = time.monotonic() - fps_start

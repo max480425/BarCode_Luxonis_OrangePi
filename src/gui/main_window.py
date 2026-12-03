@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
-import threading
 from typing import List, Optional, Tuple
 import numpy as np
 from PySide6.QtCore import QTimer, Qt, Signal, Slot
@@ -95,6 +95,16 @@ class MainWindow(QMainWindow):
         self.system_monitor = SystemMonitor(watch_path=self.storage_manager.output_dir)
         self.resource_monitor_window: Optional[ResourceMonitorWindow] = None
 
+        # Trwałe jednowątkowe pule robocze eliminują narzut tworzenia wątków na każdym skanie
+        self._detect_executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="BarcodeWorker",
+        )
+        self._snapshot_executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="SnapshotSaveWorker",
+        )
+
         # Utworzenie widżetów GUI
         self._init_ui()
 
@@ -151,10 +161,22 @@ class MainWindow(QMainWindow):
                 host=self.opc_host,
                 parent=None,
             )
+            self.opc_server.update_camera_settings(
+                auto_exposure=bool(self.camera_controls.auto_exp),
+                exposure_us=int(self.camera_controls.exposure_us),
+            )
+            self.opc_server.update_captures_state(
+                enabled=self._auto_save_active,
+                mode=self._auto_save_mode,
+                saved_count=self.storage_manager.session_saved_count,
+                total_files=total_in_dir,
+            )
             self.opc_server.status_changed.connect(self._on_opc_status_changed)
             self.opc_server.reset_baseline_requested.connect(self._on_reset_baseline)
             self.opc_server.set_baseline_requested.connect(self._on_opc_set_baseline)
             self.opc_server.clear_alarm_requested.connect(self._on_clear_alarm)
+            self.opc_server.camera_exposure_control_requested.connect(self._on_opc_camera_exposure_control)
+            self.opc_server.captures_control_requested.connect(self._on_opc_captures_control)
             self.opc_server.start()
         else:
             self._last_opc_status_str = "Wyłączony w konfiguracji"
@@ -237,14 +259,19 @@ class MainWindow(QMainWindow):
         initial_exp = self.config.get("exposure_us", 20000)
         initial_iso = self.config.get("iso", 100)
         initial_auto = self.config.get("auto_exposure", True)
+        initial_usb_af = bool(self.config.get("usb_autofocus", True))
+        initial_usb_focus = int(self.config.get("usb_focus", 0))
 
         self.camera_worker = CameraWorker(
             device_info=device_info,
             exposure_us=initial_exp,
             iso=initial_iso,
             auto_exposure=initial_auto,
+            usb_autofocus=initial_usb_af,
+            usb_focus=initial_usb_focus,
             parent=None
         )
+        self.camera_worker.set_preview_coalescing(True)
         self.camera_worker.frame_ready.connect(self._on_frame_ready)
         self.camera_worker.status_changed.connect(self._on_camera_status_changed)
         self.camera_worker.fps_updated.connect(self._on_fps_updated)
@@ -337,6 +364,30 @@ class MainWindow(QMainWindow):
                     cx: 0.5, cy: 0.5, radius: 0.5, fx: 0.5, fy: 0.5,
                     stop: 0 #00ddff, stop: 0.48 #00ddff,
                     stop: 0.56 #1b2028, stop: 1 #1b2028
+                );
+            }
+            QCheckBox {
+                spacing: 8px;
+                color: #e8eef4;
+                font-size: 12px;
+                padding: 2px 0px;
+            }
+            QCheckBox::indicator {
+                width: 15px;
+                height: 15px;
+                border-radius: 3px;
+                border: 2px solid #8899aa;
+                background-color: #1b2028;
+            }
+            QCheckBox::indicator:hover {
+                border-color: #00ddff;
+            }
+            QCheckBox::indicator:checked {
+                border: 2px solid #00ddff;
+                background-color: qradialgradient(
+                    cx: 0.5, cy: 0.5, radius: 0.55, fx: 0.5, fy: 0.5,
+                    stop: 0 #00ddff, stop: 0.55 #00ddff,
+                    stop: 0.62 #1b2028, stop: 1 #1b2028
                 );
             }
             QSlider::groove:horizontal {
@@ -500,6 +551,8 @@ class MainWindow(QMainWindow):
             initial_exp_us=self.config.get("exposure_us", 20000),
             initial_iso=self.config.get("iso", 100),
             initial_auto_exp=self.config.get("auto_exposure", True),
+            initial_usb_autofocus=bool(self.config.get("usb_autofocus", True)),
+            initial_usb_focus=int(self.config.get("usb_focus", 0)),
             initial_interval_s=self.config.get("detection_interval_s", 1.0),
             initial_roi=self.barcode_engine.roi_normalized
         )
@@ -549,6 +602,7 @@ class MainWindow(QMainWindow):
         self.camera_controls.camera_source_changed.connect(self._on_camera_source_changed)
         self.camera_controls.refresh_cameras_requested.connect(self._on_refresh_cameras)
         self.camera_controls.exposure_changed.connect(self._on_exposure_changed)
+        self.camera_controls.usb_focus_changed.connect(self._on_usb_focus_changed)
         self.camera_controls.interval_changed.connect(self._on_interval_changed)
         self.camera_controls.trigger_detection_requested.connect(self._on_detection_tick)
         self.camera_controls.roi_inputs_changed.connect(self._on_roi_changed_from_inputs)
@@ -601,6 +655,9 @@ class MainWindow(QMainWindow):
             if self.opc_server and self._current_device_info:
                 self.opc_server.update_camera(self._current_device_info.name)
             self._sync_opc_batch_state()
+            self._sync_opc_camera_settings()
+            self._sync_opc_captures_state()
+            self._refresh_resource_monitor()
         else:
             self.status_bar.showMessage(f"Serwer OPC UA: {endpoint_or_err}", 3000)
 
@@ -627,6 +684,67 @@ class MainWindow(QMainWindow):
                 mismatched=st.mismatched_codes_count
             )
 
+    def _sync_opc_camera_settings(self) -> None:
+        """Synchronizuje bieżące ustawienia trybu i czasu ekspozycji kamery do OPC UA."""
+        if self.opc_server:
+            self.opc_server.update_camera_settings(
+                auto_exposure=bool(self.camera_controls.auto_exp),
+                exposure_us=int(self.camera_controls.exposure_us),
+            )
+
+    def _sync_opc_captures_state(
+        self,
+        saved_count: Optional[int] = None,
+        total_files: Optional[int] = None,
+    ) -> None:
+        """Synchronizuje stan zbierania zdjęć oraz liczniki zapisanych plików do OPC UA."""
+        if self.opc_server:
+            sess = self.storage_manager.session_saved_count if saved_count is None else int(saved_count)
+            total = self.storage_manager.get_total_files_in_dir() if total_files is None else int(total_files)
+            self.opc_server.update_captures_state(
+                enabled=self._auto_save_active,
+                mode=self._auto_save_mode,
+                saved_count=sess,
+                total_files=total,
+            )
+
+    @Slot(bool, int)
+    def _on_opc_camera_exposure_control(self, auto_exp: bool, exposure_us: int) -> None:
+        """Aplikuje zmianę trybu (Auto/Manual) oraz czasu ekspozycji wysłaną z Ignition."""
+        self.camera_controls.apply_exposure_from_external(auto_exp, exposure_us)
+        applied_auto = bool(self.camera_controls.auto_exp)
+        applied_us = int(self.camera_controls.exposure_us)
+        iso_val = int(self.camera_controls.iso)
+        if self.camera_worker:
+            self.camera_worker.update_exposure(applied_us, iso_val, applied_auto)
+        self._schedule_config_save(immediate=True)
+        if applied_auto:
+            self.status_bar.showMessage("Ignition przełączył kamerę na Auto Exposure", 3500)
+        else:
+            self.status_bar.showMessage(
+                f"Ignition ustawił ekspozycję manualną: {applied_us / 1000.0:.3f} ms ({applied_us} µs)",
+                3500,
+            )
+
+    @Slot(bool, bool)
+    def _on_opc_captures_control(self, enabled: bool, detected_only: bool) -> None:
+        """Aplikuje z Ignition włączenie/wyłączenie zbierania zdjęć oraz warunek zapisu."""
+        prev_active = self._auto_save_active
+        self._auto_save_active = bool(enabled)
+        self._auto_save_mode = "detection_only" if detected_only else "interval"
+        self.batch_panel.set_autosave_state(self._auto_save_active, self._auto_save_mode, emit_signals=False)
+        sess_cnt = self.storage_manager.session_saved_count
+        self.video_widget.set_photo_collection_status(self._auto_save_active, self._auto_save_mode, sess_cnt)
+        self._sync_opc_captures_state(saved_count=sess_cnt)
+        self._schedule_config_save(immediate=True)
+        if self._auto_save_active:
+            mode_desc = "tylko gdy wykryto kod" if self._auto_save_mode == "detection_only" else "każda skanowana klatka"
+            self.status_bar.showMessage(f"🔴 Ignition WŁĄCZYŁ Zbieranie Zdjęć ({mode_desc}).", 4000)
+            if not prev_active and self._latest_4k_frame is not None:
+                self._on_detection_tick()
+        else:
+            self.status_bar.showMessage("⚪ Ignition WYŁĄCZYŁ Zbieranie Zdjęć.", 3500)
+
     # =========================================================================
     # PRZECHWYTYWANIE I WIDOK ZOOM 1:1
     # =========================================================================
@@ -652,27 +770,32 @@ class MainWindow(QMainWindow):
     def _on_frame_ready(self, full_frame: np.ndarray, preview_frame: np.ndarray) -> None:
         """Odbiór nowej klatki z kamery (wywoływany w głównym wątku GUI)."""
         sender = self.sender()
-        if sender is not None and sender is not self.camera_worker:
-            return
-        if sender is self.camera_worker and self._camera_disconnected:
-            return
+        worker_to_ack = sender if hasattr(sender, "notify_preview_processed") else self.camera_worker
+        try:
+            if sender is not None and sender is not self.camera_worker:
+                return
+            if sender is self.camera_worker and self._camera_disconnected:
+                return
 
-        self._camera_connected = True
-        self._camera_disconnected = False
-        self._latest_4k_frame = full_frame
-        h, w = full_frame.shape[:2]
-        self._last_resolution_str = f"{w}×{h}"
-        self.video_widget.set_full_resolution(w, h)
+            self._camera_connected = True
+            self._camera_disconnected = False
+            self._latest_4k_frame = full_frame
+            h, w = full_frame.shape[:2]
+            self._last_resolution_str = f"{w}×{h}"
+            self.video_widget.set_full_resolution(w, h)
 
-        focus_px, target_lbl = self._determine_zoom_focus_px(w, h)
-        zoom_crop, zoom_bounds = self.barcode_engine.get_zoom_crop_with_bounds(
-            full_frame, zoom_w=360, zoom_h=240, focus_px=focus_px
-        )
-        self.zoom_widget.update_zoom_frame(zoom_crop, target_label=target_lbl)
-        self.video_widget.set_zoom_bounds_4k(zoom_bounds, pinned=(self._manual_zoom_norm is not None))
+            focus_px, target_lbl = self._determine_zoom_focus_px(w, h)
+            zoom_crop, zoom_bounds = self.barcode_engine.get_zoom_crop_with_bounds(
+                full_frame, zoom_w=360, zoom_h=240, focus_px=focus_px
+            )
+            self.zoom_widget.update_zoom_frame(zoom_crop, target_label=target_lbl)
+            self.video_widget.set_zoom_bounds_4k(zoom_bounds, pinned=(self._manual_zoom_norm is not None))
 
-        # Aktualizacja głównego podglądu
-        self.video_widget.update_frame(preview_frame, self._latest_detection_result)
+            # Aktualizacja głównego podglądu
+            self.video_widget.update_frame(preview_frame, self._latest_detection_result)
+        finally:
+            if worker_to_ack is not None and hasattr(worker_to_ack, "notify_preview_processed"):
+                worker_to_ack.notify_preview_processed()
 
     @Slot(object)
     def _on_zoom_point_changed(self, norm_pt: Optional[Tuple[float, float]]) -> None:
@@ -742,11 +865,22 @@ class MainWindow(QMainWindow):
     def _on_exposure_changed(self, exposure_us: int, iso: int, auto_exp: bool) -> None:
         if self.camera_worker:
             self.camera_worker.update_exposure(exposure_us, iso, auto_exp)
+        self._sync_opc_camera_settings()
         self._schedule_config_save(immediate=False)
         if auto_exp:
             self.status_bar.showMessage("Przełączono kamerę na Auto Exposure (zalecane do pracy biurkowej)", 3000)
         else:
             self.status_bar.showMessage(f"Ustawiono ekspozycję manualną: {exposure_us} µs, ISO {iso}", 3000)
+
+    @Slot(bool, int)
+    def _on_usb_focus_changed(self, autofocus: bool, focus_val: int) -> None:
+        if self.camera_worker:
+            self.camera_worker.update_usb_focus(autofocus, focus_val)
+        self._schedule_config_save(immediate=False)
+        if autofocus:
+            self.status_bar.showMessage("Przełączono kamerę USB na Auto Focus", 3000)
+        else:
+            self.status_bar.showMessage(f"Zablokowano ostrość kamery USB (focus={focus_val})", 3000)
 
     @Slot(float)
     def _on_interval_changed(self, interval_s: float) -> None:
@@ -767,8 +901,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_detection_tick(self) -> None:
-        """Cykliczne lub ręczne uruchomienie analizy klatki w osobnym wątku roboczym."""
-        if self._latest_4k_frame is None or self._is_detecting:
+        """Cykliczne lub ręczne uruchomienie analizy klatki w trwałej puli roboczej."""
+        if self._latest_4k_frame is None or self._is_detecting or self._detect_executor is None:
             return
 
         self._is_detecting = True
@@ -777,13 +911,12 @@ class MainWindow(QMainWindow):
         self.video_widget.notify_scan_started()
         self.batch_panel.update_scanner_live_status("⏳ Analiza klatki (dekonwolucja Wienera + zxing)...", "scanning")
 
-        thread = threading.Thread(
-            target=self._worker_detect_and_verify,
-            args=(frame_copy,),
-            daemon=True,
-            name="BarcodeWorker"
-        )
-        thread.start()
+        try:
+            self._detect_executor.submit(self._worker_detect_and_verify, frame_copy)
+        except Exception as e:
+            self._is_detecting = False
+            self.video_widget.notify_scan_finished(DetectionResult())
+            logger.error("Nie udało się zlecić analizy klatki: %s", e)
 
     def _worker_detect_and_verify(self, frame: np.ndarray) -> None:
         """Wątek roboczy detekcji kodów kreskowych."""
@@ -881,10 +1014,15 @@ class MainWindow(QMainWindow):
             roi_crop = result.roi_crop if result.roi_crop is not None else analyzed_frame
             self._save_snapshot_async(analyzed_frame, roi_crop, tag=save_tag)
 
+        # Zwolnij odniesienie do wycinka ROI po obsłudze podglądu i ewentualnego zapisu
+        result.roi_crop = None
+
     def _save_snapshot_async(self, full_frame: np.ndarray, roi_crop: np.ndarray, tag: str) -> None:
         """Asynchroniczny zapis klatki i ROI do folderu captures/."""
         is_auto = tag in ("interval", "detected")
         if is_auto and self._is_saving_auto:
+            return
+        if self._snapshot_executor is None:
             return
 
         if is_auto:
@@ -918,12 +1056,18 @@ class MainWindow(QMainWindow):
                 if is_auto:
                     self._is_saving_auto = False
 
-        threading.Thread(target=_worker, daemon=True, name="SnapshotSaveWorker").start()
+        try:
+            self._snapshot_executor.submit(_worker)
+        except Exception as e:
+            if is_auto:
+                self._is_saving_auto = False
+            logger.error("Nie udało się zlecić zapisu snapshotu: %s", e)
 
     @Slot(str, int, int, str, str)
     def _on_snapshot_saved_ui(self, filename: str, sess_cnt: int, dir_cnt: int, time_str: str, tag: str) -> None:
         self.batch_panel.update_capture_status(sess_cnt, dir_cnt, time_str, filename)
         self.video_widget.notify_snapshot_saved(filename, sess_cnt, tag)
+        self._sync_opc_captures_state(saved_count=sess_cnt, total_files=dir_cnt)
 
         mode_str = "Ręczny" if tag == "manual" else ("Cykliczny" if tag == "interval" else "Detekcja")
         self.status_bar.showMessage(f"💾 [{mode_str}] Zapisano zdjęcie #{sess_cnt}: {filename}", 4000)
@@ -1001,6 +1145,17 @@ class MainWindow(QMainWindow):
             snap.process_ram_mb,
             snap.os_thread_count,
         )
+        if self.opc_server:
+            self.opc_server.update_system_metrics(
+                cpu_system_percent=snap.cpu_system_percent,
+                cpu_process_percent=snap.cpu_process_percent,
+                ram_percent=snap.ram_percent,
+                ram_used_mb=snap.ram_used_mb,
+                ram_total_mb=snap.ram_total_mb,
+                process_ram_mb=snap.process_ram_mb,
+                cpu_temp_c=snap.cpu_temp_c,
+                os_thread_count=snap.os_thread_count,
+            )
         if self.resource_monitor_window is not None and self.resource_monitor_window.isVisible():
             self.resource_monitor_window.update_metrics(snap, app_info=self._collect_app_telemetry())
 
@@ -1023,6 +1178,7 @@ class MainWindow(QMainWindow):
         self._auto_save_active = active
         sess_cnt = self.storage_manager.session_saved_count
         self.video_widget.set_photo_collection_status(self._auto_save_active, self._auto_save_mode, sess_cnt)
+        self._sync_opc_captures_state(saved_count=sess_cnt)
         self._schedule_config_save(immediate=True)
         if active:
             mode_desc = "każda skanowana klatka" if self._auto_save_mode == "interval" else "tylko przy wykryciu kodu"
@@ -1037,6 +1193,7 @@ class MainWindow(QMainWindow):
         self._auto_save_mode = mode
         sess_cnt = self.storage_manager.session_saved_count
         self.video_widget.set_photo_collection_status(self._auto_save_active, self._auto_save_mode, sess_cnt)
+        self._sync_opc_captures_state(saved_count=sess_cnt)
         self._schedule_config_save(immediate=True)
         mode_desc = "każda skanowana klatka (co interwał)" if mode == "interval" else "tylko gdy wykryto kod"
         self.status_bar.showMessage(f"Zmieniono warunek auto-zapisu: {mode_desc}", 3000)
@@ -1075,6 +1232,8 @@ class MainWindow(QMainWindow):
         exp_us = int(self.camera_controls.exposure_us)
         iso = int(self.camera_controls.iso)
         auto_exp = bool(self.camera_controls.auto_exp)
+        usb_autofocus = bool(self.camera_controls.usb_autofocus)
+        usb_focus = int(self.camera_controls.usb_focus)
 
         cfg_to_save = {
             "camera_device_id": self._current_device_info.device_id if self._current_device_info else "",
@@ -1084,6 +1243,8 @@ class MainWindow(QMainWindow):
             "exposure_us": exp_us,
             "iso": iso,
             "auto_exposure": auto_exp,
+            "usb_autofocus": usb_autofocus,
+            "usb_focus": usb_focus,
             "detection_interval_s": self.camera_controls.interval_s,
             "confirmation_threshold": self.batch_manager.confirmation_threshold,
             "auto_switch_threshold": self.batch_manager.auto_switch_threshold,
@@ -1106,6 +1267,12 @@ class MainWindow(QMainWindow):
             self.resource_monitor_window.close()
         if self.camera_worker:
             self.camera_worker.stop()
+        if self._detect_executor is not None:
+            self._detect_executor.shutdown(wait=True, cancel_futures=True)
+            self._detect_executor = None
+        if self._snapshot_executor is not None:
+            self._snapshot_executor.shutdown(wait=True, cancel_futures=True)
+            self._snapshot_executor = None
         if self.opc_server:
             self.opc_server.stop()
         event.accept()

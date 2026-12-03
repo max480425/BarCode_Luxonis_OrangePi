@@ -57,8 +57,16 @@ class VideoWidget(QWidget):
         # Animacja linii skanującej w ROI
         self._scan_line_progress: float = -1.0  # -1.0 = brak animacji, 0.0..1.0 = ruch wiązki
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(25)
+        self._anim_timer.setInterval(65)
         self._anim_timer.timeout.connect(self._on_anim_step)
+
+        # Wstępnie zcache'owane czcionki (bez alokacji na każdą klatkę)
+        self._font_disconnected = QFont("Segoe UI", 13, QFont.Weight.Bold)
+        self._font_roi_hdr = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        self._font_zoom_lbl = QFont("Segoe UI", 8, QFont.Weight.Bold)
+        self._font_barcode_lbl = QFont("Segoe UI", 11, QFont.Weight.Bold)
+        self._font_hud_main = QFont("Segoe UI", 10, QFont.Weight.Bold)
+        self._font_hud_sub = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
 
         # Stan HUD trybu zbierania zdjęć (Auto-Zapis / Snapshot)
         self._auto_save_active: bool = False
@@ -140,7 +148,7 @@ class VideoWidget(QWidget):
 
     def _on_anim_step(self) -> None:
         if self._scan_line_progress >= 0.0:
-            self._scan_line_progress += 0.08
+            self._scan_line_progress += 0.12
             if self._scan_line_progress > 1.0:
                 self._scan_line_progress = -1.0
                 if time.monotonic() > self._last_saved_toast_until:
@@ -264,21 +272,21 @@ class VideoWidget(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         target_rect = self._get_target_rect()
 
-        # 1. Rysowanie klatki wideo
+        # 1. Rysowanie klatki wideo (bez kosztownego Antialiasing przy rastrze)
         if self._image is not None and not self._image.isNull():
             painter.drawImage(target_rect, self._image)
         else:
             is_warning = bool(self._disconnected_msg)
             painter.setPen(QColor(255, 175, 60) if is_warning else QColor(150, 150, 150))
-            painter.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
+            painter.setFont(self._font_disconnected)
             msg = self._disconnected_msg or "Oczekiwanie na strumień z wybranej kamery..."
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, msg)
             return
 
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         now_mono = time.monotonic()
 
         # 2. Rysowanie aktywnej ramki ROI
@@ -318,7 +326,7 @@ class VideoWidget(QWidget):
         roi_w_px = int((rx2 - rx1) * self._full_w)
         roi_h_px = int((ry2 - ry1) * self._full_h)
         roi_header_text = f"ROI: {roi_w_px}×{roi_h_px} px ({self._full_w}×{self._full_h}) (LPM: zmień ROI | PPM: Zoom 1:1)"
-        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        painter.setFont(self._font_roi_hdr)
         hm = painter.fontMetrics()
         hw = hm.horizontalAdvance(roi_header_text) + 14
         hh = hm.height() + 6
@@ -339,7 +347,7 @@ class VideoWidget(QWidget):
             painter.setPen(QPen(z_color, 1, Qt.PenStyle.DotLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(z_rect)
-            painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+            painter.setFont(self._font_zoom_lbl)
             z_lbl = "ZOOM 1:1 (Ręczny - 2xPPM reset)" if self._zoom_pinned_manually else "ZOOM 1:1"
             painter.drawText(z_rect.left() + 4, z_rect.bottom() - 4, z_lbl)
 
@@ -372,7 +380,7 @@ class VideoWidget(QWidget):
                     hint_str = " | ".join(hints) if hints else "Popraw kąt/oświetlenie"
                     c_text = f"🔍 WYKRYTO OBSZAR KODU — {hint_str}"
 
-                    painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+                    painter.setFont(self._font_roi_hdr)
                     cm = painter.fontMetrics()
                     ctw = cm.horizontalAdvance(c_text) + 14
                     cth = cm.height() + 6
@@ -403,7 +411,7 @@ class VideoWidget(QWidget):
                 if not item.is_match:
                     label_text = f"⚠ NIEZGODNY: {item.text} [{item.format}]"
 
-                painter.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
+                painter.setFont(self._font_barcode_lbl)
                 metrics = painter.fontMetrics()
                 tw = metrics.horizontalAdvance(label_text) + 16
                 th = metrics.height() + 8
@@ -455,9 +463,9 @@ class VideoWidget(QWidget):
             )
             sub_color = QColor(255, 190, 70) if bright_warn else QColor(200, 210, 220)
 
-        painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        painter.setFont(self._font_hud_main)
         fm_main = painter.fontMetrics()
-        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.setFont(self._font_hud_sub)
         fm_sub = painter.fontMetrics()
 
         left_box_w = max(fm_main.horizontalAdvance(scan_state_txt), fm_sub.horizontalAdvance(sub_txt)) + 26
@@ -468,11 +476,11 @@ class VideoWidget(QWidget):
         painter.setBrush(QColor(12, 16, 22, 220))
         painter.drawRoundedRect(left_hud_rect, 6, 6)
 
-        painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        painter.setFont(self._font_hud_main)
         painter.setPen(scan_dot_color)
         painter.drawText(left_hud_rect.left() + 12, left_hud_rect.top() + 19, scan_state_txt)
 
-        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.setFont(self._font_hud_sub)
         painter.setPen(sub_color)
         painter.drawText(left_hud_rect.left() + 12, left_hud_rect.top() + 38, sub_txt)
 
@@ -489,7 +497,7 @@ class VideoWidget(QWidget):
             rec_border = QColor(90, 95, 105)
             rec_fg = QColor(180, 185, 195)
 
-        painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        painter.setFont(self._font_hud_main)
         fm_rec = painter.fontMetrics()
         rec_w = fm_rec.horizontalAdvance(rec_txt) + 24
         rec_h = 34
@@ -508,7 +516,7 @@ class VideoWidget(QWidget):
             painter.drawRect(target_rect.adjusted(3, 3, -3, -3))
 
         if now_mono < self._last_saved_toast_until and self._last_saved_toast_text:
-            painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+            painter.setFont(self._font_hud_main)
             tm = painter.fontMetrics()
             tw = tm.horizontalAdvance(self._last_saved_toast_text) + 28
             th = 34

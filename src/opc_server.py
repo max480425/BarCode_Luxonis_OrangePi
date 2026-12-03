@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import socket
 import sys
 import time
@@ -16,13 +17,18 @@ logger = logging.getLogger("opc_server")
 class OpcUaServerThread(QThread):
     """
     Wątek serwera OPC UA przeznaczony do integracji z systemem SCADA Ignition 8.3.
-    Wystawia odczytane kody kreskowe, stan partii, alarmy litografii, czasy analizy
-    oraz komendy sterujące (np. reset wzorca, ustawienie kodu partii z MES).
+    Wystawia odczytane kody kreskowe, stan partii, alarmy litografii, czasy analizy,
+    telemetrię CPU/RAM oraz komendy sterujące (partia, ekspozycja kamery, captures).
     """
-    status_changed = Signal(bool, str)            # (running, endpoint_or_error)
-    reset_baseline_requested = Signal()          # Zlecenie resetu wzorca z Ignition
-    set_baseline_requested = Signal(str)         # Zlecenie ustawienia nowego kodu z Ignition
-    clear_alarm_requested = Signal()             # Zlecenie wyciszenia alarmu z Ignition
+    MIN_EXPOSURE_US = 50
+    MAX_EXPOSURE_US = 33000
+
+    status_changed = Signal(bool, str)                     # (running, endpoint_or_error)
+    reset_baseline_requested = Signal()                   # Zlecenie resetu wzorca z Ignition
+    set_baseline_requested = Signal(str)                  # Zlecenie ustawienia nowego kodu z Ignition
+    clear_alarm_requested = Signal()                      # Zlecenie wyciszenia alarmu z Ignition
+    camera_exposure_control_requested = Signal(bool, int) # (auto_exposure, exposure_us)
+    captures_control_requested = Signal(bool, bool)       # (enabled, detected_only)
 
     def __init__(
         self,
@@ -50,7 +56,7 @@ class OpcUaServerThread(QThread):
         self._server: Optional[Server] = None
         self._stop_event: Optional[asyncio.Event] = None
 
-        # Węzły OPC UA
+        # Węzły OPC UA — detekcja i partia
         self._node_code = None
         self._node_last_detected_code = None
         self._node_last_detected_code_time = None
@@ -68,16 +74,57 @@ class OpcUaServerThread(QThread):
         self._node_heartbeat = None
         self._node_timestamp = None
 
-        # Węzły komend (Writable z poziomu Ignition)
+        # Węzły OPC UA — monitoring zasobów (Read-Only)
+        self._node_cpu_percent = None
+        self._node_process_cpu_percent = None
+        self._node_ram_percent = None
+        self._node_ram_used_mb = None
+        self._node_ram_total_mb = None
+        self._node_process_ram_mb = None
+        self._node_cpu_temp_c = None
+        self._node_thread_count = None
+
+        # Węzły komend i nastaw (Writable z poziomu Ignition)
         self._node_cmd_reset = None
         self._node_cmd_set_baseline = None
         self._node_cmd_clear_alarm = None
+
+        self._node_cam_auto_exp = None
+        self._node_cam_exp_ms = None
+        self._node_cam_exp_us = None
+
+        self._node_captures_enabled = None
+        self._node_captures_detected_only = None
+        self._node_captures_mode = None
+        self._node_captures_saved_count = None
+        self._node_captures_total_files = None
+
+        # Bieżące wartości nastaw po stronie serwera OPC (ochrona przed zapętleniem odczyt/zapis)
+        self._shadow_auto_exposure: bool = True
+        self._shadow_exposure_us: int = 20000
+        self._shadow_exposure_ms: float = 20.0
+        self._shadow_captures_enabled: bool = False
+        self._shadow_captures_detected_only: bool = False
+        self._shadow_captures_saved_count: int = 0
+        self._shadow_captures_total_files: int = 0
 
         # Liczniki wewnętrzne i diagnostyka sesji/subskrypcji
         self._scan_trigger_counter = 0
         self._heartbeat_counter = 0
         self._diag_clients_count = 0
         self._diag_subs_count = 0
+
+    @classmethod
+    def _clamp_exposure_us(cls, val_us: int) -> int:
+        return max(cls.MIN_EXPOSURE_US, min(cls.MAX_EXPOSURE_US, int(val_us)))
+
+    @classmethod
+    def _us_to_ms(cls, val_us: int) -> float:
+        return round(cls._clamp_exposure_us(val_us) / 1000.0, 3)
+
+    @classmethod
+    def _ms_to_us(cls, val_ms: float) -> int:
+        return cls._clamp_exposure_us(int(round(float(val_ms) * 1000.0)))
 
     @staticmethod
     def _make_data_value(value, variant_type: ua.VariantType) -> ua.DataValue:
@@ -142,9 +189,25 @@ class OpcUaServerThread(QThread):
         self._node_trigger = None
         self._node_heartbeat = None
         self._node_timestamp = None
+        self._node_cpu_percent = None
+        self._node_process_cpu_percent = None
+        self._node_ram_percent = None
+        self._node_ram_used_mb = None
+        self._node_ram_total_mb = None
+        self._node_process_ram_mb = None
+        self._node_cpu_temp_c = None
+        self._node_thread_count = None
         self._node_cmd_reset = None
         self._node_cmd_set_baseline = None
         self._node_cmd_clear_alarm = None
+        self._node_cam_auto_exp = None
+        self._node_cam_exp_ms = None
+        self._node_cam_exp_us = None
+        self._node_captures_enabled = None
+        self._node_captures_detected_only = None
+        self._node_captures_mode = None
+        self._node_captures_saved_count = None
+        self._node_captures_total_files = None
 
     def run(self) -> None:
         """Pętla główna wątku serwera OPC UA z własną pętlą zdarzeń asyncio."""
@@ -204,7 +267,28 @@ class OpcUaServerThread(QThread):
         self._node_timestamp = await obj_scanner.add_variable(idx, "LastScanTimestamp", "-", ua.VariantType.String)
 
         # ---------------------------------------------------------------------
-        # 2. TAGI KOMEND STERUJĄCYCH (Writable dla Ignition / SCADA)
+        # 1b. MONITORING ZASOBÓW SYSTEMU I PROCESU (Read-Only dla Ignition)
+        # ---------------------------------------------------------------------
+        self._node_cpu_percent = await obj_scanner.add_variable(idx, "CpuUsagePercent", 0.0, ua.VariantType.Double)
+        self._node_process_cpu_percent = await obj_scanner.add_variable(idx, "ProcessCpuUsagePercent", 0.0, ua.VariantType.Double)
+        self._node_ram_percent = await obj_scanner.add_variable(idx, "RamUsagePercent", 0.0, ua.VariantType.Double)
+        self._node_ram_used_mb = await obj_scanner.add_variable(idx, "RamUsedMb", 0.0, ua.VariantType.Double)
+        self._node_ram_total_mb = await obj_scanner.add_variable(idx, "RamTotalMb", 0.0, ua.VariantType.Double)
+        self._node_process_ram_mb = await obj_scanner.add_variable(idx, "ProcessRamMb", 0.0, ua.VariantType.Double)
+        self._node_cpu_temp_c = await obj_scanner.add_variable(idx, "CpuTempC", 0.0, ua.VariantType.Double)
+        self._node_thread_count = await obj_scanner.add_variable(idx, "ThreadCount", 0, ua.VariantType.UInt32)
+
+        init_cap_mode = "detection_only" if self._shadow_captures_detected_only else "interval"
+        self._node_captures_mode = await obj_scanner.add_variable(idx, "CapturesMode", init_cap_mode, ua.VariantType.String)
+        self._node_captures_saved_count = await obj_scanner.add_variable(
+            idx, "CapturesSavedCount", int(self._shadow_captures_saved_count), ua.VariantType.UInt32
+        )
+        self._node_captures_total_files = await obj_scanner.add_variable(
+            idx, "CapturesTotalFiles", int(self._shadow_captures_total_files), ua.VariantType.UInt32
+        )
+
+        # ---------------------------------------------------------------------
+        # 2. TAGI KOMEND I NASTAW STERUJĄCYCH (Writable dla Ignition / SCADA)
         # ---------------------------------------------------------------------
         self._node_cmd_reset = await obj_scanner.add_variable(idx, "Cmd_ResetBaseline", False, ua.VariantType.Boolean)
         await self._node_cmd_reset.set_writable()
@@ -214,6 +298,31 @@ class OpcUaServerThread(QThread):
 
         self._node_cmd_clear_alarm = await obj_scanner.add_variable(idx, "Cmd_ClearAlarm", False, ua.VariantType.Boolean)
         await self._node_cmd_clear_alarm.set_writable()
+
+        self._node_cam_auto_exp = await obj_scanner.add_variable(
+            idx, "CameraAutoExposure", bool(self._shadow_auto_exposure), ua.VariantType.Boolean
+        )
+        await self._node_cam_auto_exp.set_writable()
+
+        self._node_cam_exp_ms = await obj_scanner.add_variable(
+            idx, "CameraExposureMs", float(self._shadow_exposure_ms), ua.VariantType.Double
+        )
+        await self._node_cam_exp_ms.set_writable()
+
+        self._node_cam_exp_us = await obj_scanner.add_variable(
+            idx, "CameraExposureUs", int(self._shadow_exposure_us), ua.VariantType.Int64
+        )
+        await self._node_cam_exp_us.set_writable()
+
+        self._node_captures_enabled = await obj_scanner.add_variable(
+            idx, "CapturesEnabled", bool(self._shadow_captures_enabled), ua.VariantType.Boolean
+        )
+        await self._node_captures_enabled.set_writable()
+
+        self._node_captures_detected_only = await obj_scanner.add_variable(
+            idx, "CapturesDetectedOnly", bool(self._shadow_captures_detected_only), ua.VariantType.Boolean
+        )
+        await self._node_captures_detected_only.set_writable()
 
         # Uruchomienie serwera
         await server.start()
@@ -333,6 +442,69 @@ class OpcUaServerThread(QThread):
                         await self._node_cmd_clear_alarm.write_value(
                             self._make_data_value(False, ua.VariantType.Boolean)
                         )
+
+                    # 5. Sterowanie trybem Auto/Manual oraz czasem ekspozycji kamery (ms / µs)
+                    val_auto = await self._node_cam_auto_exp.read_value()
+                    val_ms = await self._node_cam_exp_ms.read_value()
+                    val_us = await self._node_cam_exp_us.read_value()
+
+                    auto_changed = (val_auto is not None) and (bool(val_auto) != self._shadow_auto_exposure)
+                    ms_changed = (val_ms is not None) and (
+                        not math.isfinite(float(val_ms)) or abs(float(val_ms) - self._shadow_exposure_ms) > 1e-4
+                    )
+                    us_changed = (val_us is not None) and (int(val_us) != self._shadow_exposure_us)
+
+                    if auto_changed or ms_changed or us_changed:
+                        if ms_changed:
+                            raw_ms = float(val_ms)
+                            new_us = self._ms_to_us(raw_ms) if math.isfinite(raw_ms) else self._shadow_exposure_us
+                        elif us_changed:
+                            new_us = self._clamp_exposure_us(int(val_us))
+                        else:
+                            new_us = self._shadow_exposure_us
+
+                        new_auto = bool(val_auto) if auto_changed else False
+                        new_ms = self._us_to_ms(new_us)
+                        self._shadow_auto_exposure = new_auto
+                        self._shadow_exposure_us = new_us
+                        self._shadow_exposure_ms = new_ms
+
+                        await self._write_camera_exposure_nodes(new_auto, new_ms, new_us)
+                        logger.info(
+                            "OPC UA: Odebrano nastawę ekspozycji z Ignition: %s, %.3f ms (%d µs)",
+                            "AUTO" if new_auto else "MANUAL",
+                            new_ms,
+                            new_us,
+                        )
+                        self.camera_exposure_control_requested.emit(new_auto, new_us)
+
+                    # 6. Sterowanie zbieraniem zdjęć (Captures) i trybem „tylko wykryty kod”
+                    val_cap_en = await self._node_captures_enabled.read_value()
+                    val_cap_det = await self._node_captures_detected_only.read_value()
+                    cap_en_changed = (val_cap_en is not None) and (bool(val_cap_en) != self._shadow_captures_enabled)
+                    cap_det_changed = (val_cap_det is not None) and (
+                        bool(val_cap_det) != self._shadow_captures_detected_only
+                    )
+
+                    if cap_en_changed or cap_det_changed:
+                        new_enabled = bool(val_cap_en) if cap_en_changed else self._shadow_captures_enabled
+                        new_det_only = bool(val_cap_det) if cap_det_changed else self._shadow_captures_detected_only
+                        self._shadow_captures_enabled = new_enabled
+                        self._shadow_captures_detected_only = new_det_only
+                        mode_str = "detection_only" if new_det_only else "interval"
+
+                        await self._write_captures_state_nodes(
+                            new_enabled,
+                            new_det_only,
+                            self._shadow_captures_saved_count,
+                            self._shadow_captures_total_files,
+                        )
+                        logger.info(
+                            "OPC UA: Odebrano sterowanie Captures z Ignition: %s (warunek=%s)",
+                            "WŁĄCZONE" if new_enabled else "WYŁĄCZONE",
+                            mode_str,
+                        )
+                        self.captures_control_requested.emit(new_enabled, new_det_only)
 
                 await asyncio.wait_for(_tick_io(), timeout=2.0)
 
@@ -526,6 +698,39 @@ class OpcUaServerThread(QThread):
 
         self._schedule_coroutine(_update())
 
+    async def _write_camera_exposure_nodes(self, auto_exp: bool, exp_ms: float, exp_us: int) -> None:
+        if self._node_cam_auto_exp is not None:
+            await self._node_cam_auto_exp.write_value(self._make_data_value(bool(auto_exp), ua.VariantType.Boolean))
+        if self._node_cam_exp_ms is not None:
+            await self._node_cam_exp_ms.write_value(self._make_data_value(float(exp_ms), ua.VariantType.Double))
+        if self._node_cam_exp_us is not None:
+            await self._node_cam_exp_us.write_value(self._make_data_value(int(exp_us), ua.VariantType.Int64))
+
+    async def _write_captures_state_nodes(
+        self,
+        enabled: bool,
+        detected_only: bool,
+        saved_count: int,
+        total_files: int,
+    ) -> None:
+        mode_str = "detection_only" if detected_only else "interval"
+        if self._node_captures_enabled is not None:
+            await self._node_captures_enabled.write_value(self._make_data_value(bool(enabled), ua.VariantType.Boolean))
+        if self._node_captures_detected_only is not None:
+            await self._node_captures_detected_only.write_value(
+                self._make_data_value(bool(detected_only), ua.VariantType.Boolean)
+            )
+        if self._node_captures_mode is not None:
+            await self._node_captures_mode.write_value(self._make_data_value(mode_str, ua.VariantType.String))
+        if self._node_captures_saved_count is not None:
+            await self._node_captures_saved_count.write_value(
+                self._make_data_value(max(0, int(saved_count)), ua.VariantType.UInt32)
+            )
+        if self._node_captures_total_files is not None:
+            await self._node_captures_total_files.write_value(
+                self._make_data_value(max(0, int(total_files)), ua.VariantType.UInt32)
+            )
+
     def update_camera(self, camera_name: str) -> None:
         """Aktualizuje nazwę aktualnie aktywnej kamery w OPC UA."""
         if not self._running or not self._ready or self._loop is None or self._node_camera is None:
@@ -538,5 +743,130 @@ class OpcUaServerThread(QThread):
                 await self._node_camera.write_value(self._make_data_value(str(camera_name), ua.VariantType.String))
             except Exception as e:
                 logger.debug("Błąd zapisu kamery do OPC UA: %s", e)
+
+        self._schedule_coroutine(_update())
+
+    def update_camera_settings(self, auto_exposure: bool, exposure_us: int) -> None:
+        """Synchronizuje tryb i czas ekspozycji kamery (ms oraz µs) do tagów OPC UA."""
+        auto_b = bool(auto_exposure)
+        clamped_us = self._clamp_exposure_us(exposure_us)
+        exp_ms = self._us_to_ms(clamped_us)
+
+        if not self._running:
+            self._shadow_auto_exposure = auto_b
+            self._shadow_exposure_us = clamped_us
+            self._shadow_exposure_ms = exp_ms
+            return
+
+        if not self._ready or self._loop is None:
+            return
+
+        async def _update():
+            try:
+                if not self._ready:
+                    return
+                if auto_b == self._shadow_auto_exposure and clamped_us == self._shadow_exposure_us:
+                    return
+                self._shadow_auto_exposure = auto_b
+                self._shadow_exposure_us = clamped_us
+                self._shadow_exposure_ms = exp_ms
+                await self._write_camera_exposure_nodes(auto_b, exp_ms, clamped_us)
+            except Exception as e:
+                logger.debug("Błąd zapisu ekspozycji kamery do OPC UA: %s", e)
+
+        self._schedule_coroutine(_update())
+
+    def update_captures_state(
+        self,
+        enabled: bool,
+        mode: str,
+        saved_count: int,
+        total_files: int,
+    ) -> None:
+        """Synchronizuje stan zbierania zdjęć (Captures) i liczniki plików do tagów OPC UA."""
+        en_b = bool(enabled)
+        det_only_b = (str(mode) == "detection_only")
+        saved_i = max(0, int(saved_count))
+        total_i = max(0, int(total_files))
+
+        if not self._running:
+            self._shadow_captures_enabled = en_b
+            self._shadow_captures_detected_only = det_only_b
+            self._shadow_captures_saved_count = saved_i
+            self._shadow_captures_total_files = total_i
+            return
+
+        if not self._ready or self._loop is None:
+            return
+
+        async def _update():
+            try:
+                if not self._ready:
+                    return
+                if (
+                    en_b == self._shadow_captures_enabled
+                    and det_only_b == self._shadow_captures_detected_only
+                    and saved_i == self._shadow_captures_saved_count
+                    and total_i == self._shadow_captures_total_files
+                ):
+                    return
+                self._shadow_captures_enabled = en_b
+                self._shadow_captures_detected_only = det_only_b
+                self._shadow_captures_saved_count = saved_i
+                self._shadow_captures_total_files = total_i
+                await self._write_captures_state_nodes(en_b, det_only_b, saved_i, total_i)
+            except Exception as e:
+                logger.debug("Błąd zapisu stanu Captures do OPC UA: %s", e)
+
+        self._schedule_coroutine(_update())
+
+    def update_system_metrics(
+        self,
+        cpu_system_percent: float,
+        cpu_process_percent: float,
+        ram_percent: float,
+        ram_used_mb: float,
+        ram_total_mb: float,
+        process_ram_mb: float,
+        cpu_temp_c: Optional[float],
+        os_thread_count: int,
+    ) -> None:
+        """Aktualizuje tagi monitoringu zużycia CPU, pamięci RAM i liczby wątków w OPC UA."""
+        if not self._running or not self._ready or self._loop is None or self._node_cpu_percent is None:
+            return
+
+        cpu_sys = round(float(cpu_system_percent), 1)
+        cpu_proc = round(float(cpu_process_percent), 1)
+        ram_pct = round(float(ram_percent), 1)
+        ram_used = round(float(ram_used_mb), 1)
+        ram_tot = round(float(ram_total_mb), 1)
+        proc_ram = round(float(process_ram_mb), 1)
+        temp_val = round(float(cpu_temp_c), 1) if cpu_temp_c is not None else 0.0
+        threads_i = max(0, int(os_thread_count))
+
+        async def _update():
+            try:
+                if not self._ready:
+                    return
+                if self._node_cpu_percent is not None:
+                    await self._node_cpu_percent.write_value(self._make_data_value(cpu_sys, ua.VariantType.Double))
+                if self._node_process_cpu_percent is not None:
+                    await self._node_process_cpu_percent.write_value(
+                        self._make_data_value(cpu_proc, ua.VariantType.Double)
+                    )
+                if self._node_ram_percent is not None:
+                    await self._node_ram_percent.write_value(self._make_data_value(ram_pct, ua.VariantType.Double))
+                if self._node_ram_used_mb is not None:
+                    await self._node_ram_used_mb.write_value(self._make_data_value(ram_used, ua.VariantType.Double))
+                if self._node_ram_total_mb is not None:
+                    await self._node_ram_total_mb.write_value(self._make_data_value(ram_tot, ua.VariantType.Double))
+                if self._node_process_ram_mb is not None:
+                    await self._node_process_ram_mb.write_value(self._make_data_value(proc_ram, ua.VariantType.Double))
+                if self._node_cpu_temp_c is not None:
+                    await self._node_cpu_temp_c.write_value(self._make_data_value(temp_val, ua.VariantType.Double))
+                if self._node_thread_count is not None:
+                    await self._node_thread_count.write_value(self._make_data_value(threads_i, ua.VariantType.UInt32))
+            except Exception as e:
+                logger.debug("Błąd zapisu metryk CPU/RAM do OPC UA: %s", e)
 
         self._schedule_coroutine(_update())

@@ -4,6 +4,18 @@ import logging
 import os
 import signal
 import sys
+
+# Ograniczenie wielowątkowości BLAS/OpenMP zanim załadują się numpy / OpenCV,
+# aby zapobiec rozrostowi pul wątków i przeciążeniu CPU na ARM64 (Orange Pi 5).
+for _env_key in (
+    "OPENBLAS_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_env_key, "1")
+
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 from src.gui.main_window import MainWindow
