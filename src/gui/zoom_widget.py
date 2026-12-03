@@ -7,6 +7,7 @@ import numpy as np
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import QWidget
+from src.gui.video_widget import bgr_to_qimage_rgb32
 
 
 class ZoomWidget(QWidget):
@@ -44,21 +45,19 @@ class ZoomWidget(QWidget):
             self.update()
             return
 
-        h, w, ch = crop_bgr.shape
+        h, w = crop_bgr.shape[:2]
         self._crop_shape = (w, h)
 
         now_mono = time.monotonic()
         if (now_mono - self._last_metrics_ts) >= 0.20:
             self._last_metrics_ts = now_mono
-            gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+            gray = crop_bgr if crop_bgr.ndim == 2 else cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
             self._brightness = float(gray.mean())
             norm = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
             den = cv2.GaussianBlur(norm, (5, 5), 1.2)
             self._sharpness = float(cv2.Laplacian(den, cv2.CV_64F).var())
 
-        crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-        bytes_per_line = ch * w
-        self._image = QImage(crop_rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
+        self._image = bgr_to_qimage_rgb32(crop_bgr)
         self.update()
 
     def paintEvent(self, event) -> None:

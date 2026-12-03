@@ -10,6 +10,18 @@ from PySide6.QtWidgets import QWidget
 from src.barcode_engine import BarcodeItem, CandidateBox, DetectionResult
 
 
+def bgr_to_qimage_rgb32(frame: np.ndarray) -> QImage:
+    """Konwertuje tablicę OpenCV (BGR/GRAY/BGRA) na natywny QImage Format_RGB32 bez narzutu konwersji w QPainter."""
+    h, w = frame.shape[:2]
+    if frame.ndim == 2:
+        bgra = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGRA)
+    elif frame.shape[2] == 4:
+        bgra = np.ascontiguousarray(frame)
+    else:
+        bgra = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
+    return QImage(bgra.data, w, h, 4 * w, QImage.Format.Format_RGB32).copy()
+
+
 class VideoWidget(QWidget):
     """
     Interaktywny widżet wyświetlający skalowany podgląd wideo z kamery,
@@ -56,8 +68,9 @@ class VideoWidget(QWidget):
 
         # Animacja linii skanującej w ROI
         self._scan_line_progress: float = -1.0  # -1.0 = brak animacji, 0.0..1.0 = ruch wiązki
+        self._anim_ran_for_scan: bool = False
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(65)
+        self._anim_timer.setInterval(80)
         self._anim_timer.timeout.connect(self._on_anim_step)
 
         # Wstępnie zcache'owane czcionki (bez alokacji na każdą klatkę)
@@ -100,6 +113,7 @@ class VideoWidget(QWidget):
     def notify_scan_started(self) -> None:
         """Wywoływane w momencie rozpoczęcia analizy klatki przez zxing-cpp."""
         self._is_scanning_now = True
+        self._anim_ran_for_scan = True
         self._scan_line_progress = 0.0
         if not self._anim_timer.isActive():
             self._anim_timer.start()
@@ -115,9 +129,10 @@ class VideoWidget(QWidget):
         self._roi_brightness = result.roi_brightness
         self._roi_sharpness = result.roi_sharpness
         self._last_scan_time_str = time.strftime("%H:%M:%S", time.localtime(result.timestamp))
-        if self._scan_line_progress < 0.0:
+        if not self._anim_ran_for_scan and self._scan_line_progress < 0.0:
             self._scan_line_progress = 0.0
             self._anim_timer.start()
+        self._anim_ran_for_scan = False
         self.update()
 
     def set_photo_collection_status(self, active: bool, mode: str, saved_count: int) -> None:
@@ -148,7 +163,7 @@ class VideoWidget(QWidget):
 
     def _on_anim_step(self) -> None:
         if self._scan_line_progress >= 0.0:
-            self._scan_line_progress += 0.12
+            self._scan_line_progress += 0.14
             if self._scan_line_progress > 1.0:
                 self._scan_line_progress = -1.0
                 if time.monotonic() > self._last_saved_toast_until:
@@ -163,6 +178,7 @@ class VideoWidget(QWidget):
         self._barcodes = []
         self._candidates = []
         self._is_scanning_now = False
+        self._anim_ran_for_scan = False
         self._scan_line_progress = -1.0
         self._zoom_bounds_4k = None
         self._disconnected_msg = message
@@ -170,15 +186,21 @@ class VideoWidget(QWidget):
         self.update()
 
     def update_frame(self, frame_bgr: np.ndarray, detection_result: Optional[DetectionResult] = None) -> None:
-        """Aktualizacja wyświetlanej klatki wideo."""
+        """Aktualizacja wyświetlanej klatki wideo z pre-skalowaniem do rozmiaru docelowego."""
         self._disconnected_msg = ""
-        h, w, ch = frame_bgr.shape
+        h, w = frame_bgr.shape[:2]
         self._raw_w = w
         self._raw_h = h
 
-        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        bytes_per_line = ch * w
-        self._image = QImage(frame_rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
+        target_rect = self._compute_target_rect(w, h)
+        tw = target_rect.width()
+        th = target_rect.height()
+        if tw >= 16 and th >= 16 and (w != tw or h != th):
+            src_img = cv2.resize(frame_bgr, (tw, th), interpolation=cv2.INTER_LINEAR)
+        else:
+            src_img = frame_bgr
+
+        self._image = bgr_to_qimage_rgb32(src_img)
 
         if detection_result is not None:
             self._barcodes = detection_result.barcodes
@@ -186,14 +208,14 @@ class VideoWidget(QWidget):
 
         self.update()
 
-    def _get_target_rect(self) -> QRect:
-        """Oblicza prostokąt obrazu z zachowaniem proporcji 16:9."""
-        if self._image is None:
-            return self.rect()
-
+    def _compute_target_rect(self, raw_w: int, raw_h: int) -> QRect:
+        """Oblicza prostokąt obrazu z zachowaniem proporcji klatki."""
         widget_w = self.width()
         widget_h = self.height()
-        aspect_img = self._raw_w / self._raw_h
+        if widget_w <= 0 or widget_h <= 0 or raw_w <= 0 or raw_h <= 0:
+            return self.rect()
+
+        aspect_img = raw_w / raw_h
         aspect_widget = widget_w / widget_h
 
         if aspect_widget > aspect_img:
@@ -208,6 +230,12 @@ class VideoWidget(QWidget):
             offset_y = (widget_h - target_h) // 2
 
         return QRect(offset_x, offset_y, target_w, target_h)
+
+    def _get_target_rect(self) -> QRect:
+        """Oblicza prostokąt obrazu z zachowaniem proporcji 16:9."""
+        if self._image is None:
+            return self.rect()
+        return self._compute_target_rect(self._raw_w, self._raw_h)
 
     def _widget_to_norm(self, pt: QPoint, target_rect: QRect) -> Tuple[float, float]:
         if target_rect.width() == 0 or target_rect.height() == 0:
@@ -275,9 +303,12 @@ class VideoWidget(QWidget):
 
         target_rect = self._get_target_rect()
 
-        # 1. Rysowanie klatki wideo (bez kosztownego Antialiasing przy rastrze)
+        # 1. Rysowanie klatki wideo (1:1 blit gdy pre-skalowana, bez kosztownego Antialiasing przy rastrze)
         if self._image is not None and not self._image.isNull():
-            painter.drawImage(target_rect, self._image)
+            if self._image.size() == target_rect.size():
+                painter.drawImage(target_rect.topLeft(), self._image)
+            else:
+                painter.drawImage(target_rect, self._image)
         else:
             is_warning = bool(self._disconnected_msg)
             painter.setPen(QColor(255, 175, 60) if is_warning else QColor(150, 150, 150))

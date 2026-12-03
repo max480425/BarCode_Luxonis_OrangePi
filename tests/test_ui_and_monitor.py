@@ -555,6 +555,124 @@ def test_mainwindow_opc_exposure_captures_and_sysmon_sync():
     print("[OK] Integracja MainWindow <-> OPC UA (ekspozycja ms, captures detection_only, CPU/RAM) zaliczona!")
 
 
+def test_interval_switching_anti_stutter_and_ui_optimizations():
+    """Weryfikuje odporność na przycinanie po przełączaniu interwałów 1/2/5 FPS i powrocie do 1s."""
+    import numpy as np
+    from PySide6.QtGui import QImage
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    cam = CameraDeviceInfo("opencv", "opencv:0", "C922 Pro Stream Webcam [USB #0]", index=0)
+    full_1080 = np.full((1080, 1920, 3), 120, dtype=np.uint8)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tp = Path(tmp)
+        storage = StorageManager(output_dir=tp / "captures", config_path=tp / "data" / "config.json")
+        storage.save_config({
+            "opc_ua_enabled": False,
+            "detection_interval_s": 1.0,
+            "auto_save_on_detection": False,
+        })
+
+        with patch("src.gui.main_window.enumerate_cameras", return_value=[cam]), \
+             patch.object(CameraWorker, "start", return_value=None), \
+             patch.object(CameraWorker, "stop", return_value=None):
+            win = MainWindow(storage_manager=storage)
+            win.show()
+            app.processEvents()
+
+            # 1. Szybkie przełączanie między 1.0s, 0.5s, 0.2s i powrót do 1.0s
+            for target_s in (0.5, 0.2, 0.5, 0.2, 1.0):
+                for idx in range(win.camera_controls.combo_interval.count()):
+                    if abs(win.camera_controls.combo_interval.itemData(idx) - target_s) < 0.05:
+                        win.camera_controls.combo_interval.setCurrentIndex(idx)
+                        break
+                app.processEvents()
+
+            assert win.detect_timer.interval() == 1000
+            assert abs(win.video_widget._scan_interval_s - 1.0) < 1e-6
+
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                app.processEvents()
+                if abs(storage.load_config().get("detection_interval_s", 0.0) - 1.0) < 1e-6:
+                    break
+                time.sleep(0.03)
+            assert abs(storage.load_config()["detection_interval_s"] - 1.0) < 1e-6
+
+            # 2. Pacing podglądu ~15 FPS i watchdog 2.0 s koalescencji (brak zalewania przy zawieszeniu < 2s)
+            worker = win.camera_worker
+            assert worker is not None
+            emitted_previews = []
+            worker.frame_ready.disconnect(win._on_frame_ready)
+            worker.frame_ready.connect(lambda f, p: emitted_previews.append(p))
+
+            last_mono = worker._emit_preview_if_ready(full_1080, 0.0)
+            assert len(emitted_previews) == 1
+            assert emitted_previews[0].shape[1] <= 960
+            # Zbyt szybka kolejna klatka (< 66 ms) i brak potwierdzenia z GUI nie emituje duplikatu
+            same_mono = worker._emit_preview_if_ready(full_1080, last_mono)
+            assert same_mono == last_mono and len(emitted_previews) == 1
+            # Nawet po upływie 0.5 s (< watchdog 2.0 s) slot pozostaje zablokowany dopóki GUI nie potwierdzi
+            worker._preview_emitted_at = time.monotonic() - 0.5
+            assert worker._try_acquire_preview_slot() is False
+            worker.notify_preview_processed()
+            worker.frame_ready.connect(win._on_frame_ready)
+
+            # 3. VideoWidget: pre-skalowany Format_RGB32 + brak ponownego startu animacji po ciężkim skanie
+            win.video_widget.update_frame(emitted_previews[0])
+            app.processEvents()
+            assert win.video_widget._image is not None
+            assert win.video_widget._image.format() == QImage.Format.Format_RGB32
+            assert win.video_widget._image.size() == win.video_widget._get_target_rect().size()
+
+            win.video_widget.notify_scan_started()
+            while win.video_widget._scan_line_progress >= 0.0:
+                win.video_widget._on_anim_step()
+            assert win.video_widget._anim_timer.isActive() is False
+            win.video_widget.notify_scan_finished(DetectionResult(duration_ms=420.0, timestamp=time.time(), scan_id=1))
+            assert win.video_widget._anim_timer.isActive() is False, (
+                "Zakończenie wolnego skanu nie powinno uruchamiać drugiej pętli animacji"
+            )
+
+            # 4. BatchPanel pomija przebudowę tabeli QTableWidget, gdy historia się nie zmieniła
+            with patch.object(win.batch_panel.table, "setRowCount", wraps=win.batch_panel.table.setRowCount) as spy_rows:
+                win._on_detection_done(DetectionResult(duration_ms=40.0, timestamp=time.time(), scan_id=2), None)
+                win._on_detection_done(DetectionResult(duration_ms=40.0, timestamp=time.time(), scan_id=3), None)
+                assert spy_rows.call_count <= 1, f"Niepotrzebna przebudowa tabeli przy pustych skanach: {spy_rows.call_count}"
+
+            # 5. Przy wyłączonym auto-zapisie detekcja kopiuje wyłącznie wycinek ROI (bez pełnej klatki 1080p/4K)
+            win._latest_4k_frame = full_1080
+            submitted = []
+            with patch.object(win._detect_executor, "submit", side_effect=lambda fn, *a: submitted.append(a)):
+                win._auto_save_active = False
+                win._last_scan_was_heavy = False
+                win._on_detection_tick()
+                assert len(submitted) == 1
+                assert submitted[0][0] is None and submitted[0][1] is not None
+                win._is_detecting = False
+
+                win._auto_save_active = True
+                win._on_detection_tick()
+                assert len(submitted) == 2
+                assert submitted[1][0] is not None and submitted[1][1] is None
+                win._is_detecting = False
+
+            # 6. Asynchroniczny monitor zasobów w tle aktualizuje etykietę bez blokowania GUI
+            win.batch_panel.lbl_sys_perf.setText("INIT")
+            win._on_sys_monitor_tick()
+            deadline_mon = time.monotonic() + 2.0
+            while win.batch_panel.lbl_sys_perf.text() == "INIT" and time.monotonic() < deadline_mon:
+                app.processEvents()
+                time.sleep(0.02)
+            assert "CPU:" in win.batch_panel.lbl_sys_perf.text()
+
+            win.close()
+            app.processEvents()
+            assert win._monitor_executor is None
+
+    print("[OK] Test odporności na przełączanie 1/2/5 FPS, backpressure podglądu i optymalizacji GUI zaliczony!")
+
+
 if __name__ == "__main__":
     test_batch_manager_clear_history()
     test_batch_manager_auto_switch_after_10_identical_codes()
@@ -564,4 +682,5 @@ if __name__ == "__main__":
     test_roi_and_settings_persist_immediately_without_close()
     test_executor_reuse_preview_coalescing_and_usb_focus_persistence()
     test_mainwindow_opc_exposure_captures_and_sysmon_sync()
+    test_interval_switching_anti_stutter_and_ui_optimizations()
     print("\n=== WSZYSTKIE NOWE TESTY UI I MONITORA ZASOBÓW ZAKOŃCZONE SUKCESEM! ===")

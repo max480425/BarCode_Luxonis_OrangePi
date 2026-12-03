@@ -39,6 +39,7 @@ class BatchPanel(QWidget):
     def __init__(self, batch_manager: BatchManager, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.batch_manager = batch_manager
+        self._last_rendered_history_version: int = -1
         self.setMinimumWidth(360)
         self._init_ui()
 
@@ -520,26 +521,35 @@ class BatchPanel(QWidget):
             f"Kody: {st.total_barcodes_detected} (Zgodne: {st.matched_codes_count}, Inne: {st.mismatched_codes_count})"
         )
 
+        cur_hist_ver = getattr(self.batch_manager, "history_version", -1)
+        if cur_hist_ver == self._last_rendered_history_version and cur_hist_ver >= 0:
+            return
+        self._last_rendered_history_version = cur_hist_ver
+
         total_hist = len(self.batch_manager.history)
         history = self.batch_manager.history[:40]
         self.lbl_log_count.setText(f"Wpisy w logu: {total_hist} (widoczne maks. 40):")
-        self.table.setRowCount(len(history))
-        for row, entry in enumerate(history):
-            item_time = QTableWidgetItem(entry.timestamp_str)
-            item_code = QTableWidgetItem(entry.code)
-            item_fmt = QTableWidgetItem(entry.format)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(history))
+            for row, entry in enumerate(history):
+                item_time = QTableWidgetItem(entry.timestamp_str)
+                item_code = QTableWidgetItem(entry.code)
+                item_fmt = QTableWidgetItem(entry.format)
 
-            if entry.is_match:
-                item_status = QTableWidgetItem("ZGODNY")
-                item_status.setForeground(QColor(0, 230, 80))
-            else:
-                item_status = QTableWidgetItem("⚠ INNY KOD")
-                item_status.setForeground(QColor(255, 60, 60))
+                if entry.is_match:
+                    item_status = QTableWidgetItem("ZGODNY")
+                    item_status.setForeground(QColor(0, 230, 80))
+                else:
+                    item_status = QTableWidgetItem("⚠ INNY KOD")
+                    item_status.setForeground(QColor(255, 60, 60))
 
-            item_dur = QTableWidgetItem(f"{entry.duration_ms:.1f}")
+                item_dur = QTableWidgetItem(f"{entry.duration_ms:.1f}")
 
-            self.table.setItem(row, 0, item_time)
-            self.table.setItem(row, 1, item_code)
-            self.table.setItem(row, 2, item_fmt)
-            self.table.setItem(row, 3, item_status)
-            self.table.setItem(row, 4, item_dur)
+                self.table.setItem(row, 0, item_time)
+                self.table.setItem(row, 1, item_code)
+                self.table.setItem(row, 2, item_fmt)
+                self.table.setItem(row, 3, item_status)
+                self.table.setItem(row, 4, item_dur)
+        finally:
+            self.table.setUpdatesEnabled(True)

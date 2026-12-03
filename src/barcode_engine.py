@@ -53,7 +53,7 @@ class BarcodeEngine:
     def __init__(
         self,
         roi_normalized: Tuple[float, float, float, float] = (0.1, 0.2, 0.9, 0.8),
-        max_fallback_ms: float = 650.0,
+        max_fallback_ms: float = 450.0,
     ):
         self.roi_normalized = self._validate_roi(roi_normalized)
         self.max_fallback_ms = max(100.0, float(max_fallback_ms))
@@ -417,7 +417,7 @@ class BarcodeEngine:
                     sub_res = zxingcpp.read_barcodes(
                         prep,
                         try_rotate=True,
-                        try_downscale=True,
+                        try_downscale=(inv_scale >= 1.0),
                         try_invert=True,
                         binarizer=binarizer
                     )
@@ -456,6 +456,9 @@ class BarcodeEngine:
         g2 = cv2.resize(work, (w2, h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
         # Umiarkowane wygładzenie wzdłuż pionowych pasków redukujące szum matrycy bez rozmycia skosu
         g2 = cv2.GaussianBlur(g2, (1, 11), 0)
+
+        if deadline is not None and time.perf_counter() > deadline:
+            return []
 
         F = np.fft.rfft(g2, axis=1)
         freqs = np.fft.rfftfreq(w2)
@@ -502,11 +505,23 @@ class BarcodeEngine:
         Główna funkcja wykonująca wieloetapową detekcję kodów kreskowych na wycinku ROI.
         """
         t_start = time.perf_counter()
+        roi_crop, roi_bounds = self.crop_roi(frame_full)
+        return self.detect_roi(roi_crop, roi_bounds, _t_start=t_start)
+
+    def detect_roi(
+        self,
+        roi_crop: np.ndarray,
+        roi_bounds_px: Tuple[int, int, int, int],
+        _t_start: Optional[float] = None,
+    ) -> DetectionResult:
+        """
+        Wieloetapowa detekcja kodów kreskowych bezpośrednio na wyciętym obszarze ROI.
+        """
+        t_start = _t_start if _t_start is not None else time.perf_counter()
         fallback_deadline = t_start + (self.max_fallback_ms / 1000.0)
         self._scan_counter += 1
         scan_id = self._scan_counter
-
-        roi_crop, (rx1, ry1, rx2, ry2) = self.crop_roi(frame_full)
+        rx1, ry1, rx2, ry2 = roi_bounds_px
 
         if roi_crop.size == 0 or roi_crop.shape[0] < 10 or roi_crop.shape[1] < 10:
             return DetectionResult(
@@ -539,12 +554,11 @@ class BarcodeEngine:
         # ETAP 2: Lokalizacja kandydatów paskowych + szybkie wzmocnienie + Dekonwolucja Wienera FFT
         candidates: List[CandidateBox] = []
         if not items:
-            all_candidates = self._find_barcode_candidates(gray, rx1, ry1, max_candidates=4)
-            candidates = all_candidates[:3]
+            candidates = self._find_barcode_candidates(gray, rx1, ry1, max_candidates=3)
             h_roi, w_roi = gray.shape[:2]
 
             padded_subs = []
-            for cand in all_candidates:
+            for cand in candidates[:2]:
                 cx1, cy1, cx2, cy2 = cand.rect_roi
                 pad_x = max(70, int((cx2 - cx1) * 0.55))
                 pad_y = max(70, int((cy2 - cy1) * 0.55))
@@ -556,24 +570,22 @@ class BarcodeEngine:
                 if sub.size > 0:
                     padded_subs.append((cand, sub, px1, py1))
 
-            # 2A. Najpierw ultraszybkie wzmocnienie CLAHE + upscaling 2x + Unsharp na wszystkich top kandydatach
-            for _cand, sub, px1, py1 in padded_subs:
+            # Dla każdego z top-2 kandydatów łączymy szybkie wzmocnienie z dekonwolucją Wienera przed przejściem dalej
+            for cand, sub, px1, py1 in padded_subs:
+                if time.perf_counter() > fallback_deadline:
+                    break
                 fast_items = self._enhance_and_read_fast(sub, px1, py1, rx1, ry1, deadline=fallback_deadline)
                 if fast_items:
                     items.extend(fast_items)
                     break
-
-            # 2B. Jeśli szybka ścieżka nie odczytała, 1D Dekonwolucja Wienera FFT z budżetem czasowym
-            if not items:
-                for cand, sub, px1, py1 in padded_subs:
-                    if time.perf_counter() > fallback_deadline:
-                        break
-                    wiener_items = self._wiener_deconvolve_and_read(
-                        sub, px1, py1, rx1, ry1, orient=cand.orientation, deadline=fallback_deadline
-                    )
-                    if wiener_items:
-                        items.extend(wiener_items)
-                        break
+                if time.perf_counter() > fallback_deadline:
+                    break
+                wiener_items = self._wiener_deconvolve_and_read(
+                    sub, px1, py1, rx1, ry1, orient=cand.orientation, deadline=fallback_deadline
+                )
+                if wiener_items:
+                    items.extend(wiener_items)
+                    break
 
             # 2C. Jeśli brak kandydatów przy bardzo ciasnym ROI (< 650 px), próba Wienera bezpośrednio na całym ROI
             if not items and not padded_subs and max(h_roi, w_roi) < 650 and time.perf_counter() < fallback_deadline:

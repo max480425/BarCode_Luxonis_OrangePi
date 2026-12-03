@@ -49,6 +49,7 @@ class BatchManager:
         # Statystyki i historia
         self.stats = BatchStatistics()
         self.history: List[LogEntry] = []
+        self.history_version: int = 0
         self.max_history_entries: int = 200
 
     def reset_baseline(self) -> None:
@@ -79,6 +80,7 @@ class BatchManager:
     def clear_history(self) -> None:
         """Natychmiastowo czyści listę historii ostatnich odczytów (Live Log)."""
         self.history.clear()
+        self.history_version += 1
 
     def accept_candidate_as_new_baseline(self) -> None:
         """Zaakceptowanie wykrytego kandydata jako nowej partii bazowej."""
@@ -168,5 +170,6 @@ class BatchManager:
         # Obcięcie historii
         if len(self.history) > self.max_history_entries:
             self.history = self.history[:self.max_history_entries]
+        self.history_version += 1
 
         return self.batch_change_alarm

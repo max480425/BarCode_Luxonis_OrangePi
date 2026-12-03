@@ -245,7 +245,9 @@ class CameraWorker(QThread):
         self._preview_mutex = QMutex()
         self._coalesce_preview = False
         self._preview_in_flight = False
+        self._preview_in_flight_count = 0
         self._preview_emitted_at = 0.0
+        self._preview_min_interval_s = 1.0 / 15.0  # Płynny podgląd GUI max ~15 FPS; detektor zawsze ma pełne FPS kamery
 
         # Ostatnia klatka w pamięci
         self._latest_full_frame: Optional[np.ndarray] = None
@@ -287,12 +289,15 @@ class CameraWorker(QThread):
         self._preview_mutex.lock()
         self._coalesce_preview = bool(enabled)
         self._preview_in_flight = False
+        self._preview_in_flight_count = 0
         self._preview_mutex.unlock()
 
     def notify_preview_processed(self) -> None:
         """Potwierdza zakończenie przetwarzania klatki podglądu w wątku GUI."""
         self._preview_mutex.lock()
-        self._preview_in_flight = False
+        if self._preview_in_flight_count > 0:
+            self._preview_in_flight_count -= 1
+        self._preview_in_flight = (self._preview_in_flight_count > 0)
         self._preview_mutex.unlock()
 
     def _try_acquire_preview_slot(self) -> bool:
@@ -302,13 +307,35 @@ class CameraWorker(QThread):
             if not self._coalesce_preview:
                 return True
             now_mono = time.monotonic()
-            if self._preview_in_flight and (now_mono - self._preview_emitted_at) < 0.40:
+            # Watchdog 2.0 s chroni przed zablokowaniem przy ukrytym widżecie,
+            # nie zrywając koalescencji podczas krótkich zawieszeń GUI/X11 (< 2.0 s).
+            if self._preview_in_flight_count > 0 and (now_mono - self._preview_emitted_at) < 2.0:
                 return False
+            self._preview_in_flight_count = min(2, self._preview_in_flight_count + 1)
             self._preview_in_flight = True
             self._preview_emitted_at = now_mono
             return True
         finally:
             self._preview_mutex.unlock()
+
+    def _emit_preview_if_ready(self, full_frame: np.ndarray, last_preview_mono: float) -> float:
+        """Emituje klatkę podglądu z ograniczeniem do ~15 FPS i poszanowaniem backpressure GUI."""
+        now_mono = time.monotonic()
+        if self._coalesce_preview and (now_mono - last_preview_mono) < self._preview_min_interval_s:
+            return last_preview_mono
+        if not self._try_acquire_preview_slot():
+            return last_preview_mono
+
+        fh, fw = full_frame.shape[:2]
+        if fw > 960:
+            prev_w = 960
+            prev_h = int(round(prev_w * (fh / float(fw))))
+            preview_frame = cv2.resize(full_frame, (prev_w, prev_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            preview_frame = full_frame.copy()
+
+        self.frame_ready.emit(full_frame, preview_frame)
+        return now_mono
 
     def update_exposure(self, exposure_us: int, iso: int, auto_exposure: bool = False) -> None:
         """Asynchroniczne zlecenie aktualizacji parametrów naświetlania kamery."""
@@ -505,6 +532,7 @@ class CameraWorker(QThread):
 
             fps_start = time.monotonic()
             fps_counter = 0
+            last_preview_mono = 0.0
             first_frame_seen = False
             consecutive_failures = 0
             fail_started_at: Optional[float] = None
@@ -585,17 +613,7 @@ class CameraWorker(QThread):
                     self._latest_full_frame = full_frame
                     self._latest_frame_mutex.unlock()
 
-                    if self._try_acquire_preview_slot():
-                        # Skalowanie podglądu z zachowaniem proporcji wyłącznie gdy GUI jest gotowe na kolejną klatkę
-                        fh, fw = full_frame.shape[:2]
-                        if fw > 1280:
-                            prev_w = 1280
-                            prev_h = int(round(prev_w * (fh / float(fw))))
-                            preview_frame = cv2.resize(full_frame, (prev_w, prev_h), interpolation=cv2.INTER_LINEAR)
-                        else:
-                            preview_frame = full_frame.copy()
-
-                        self.frame_ready.emit(full_frame, preview_frame)
+                    last_preview_mono = self._emit_preview_if_ready(full_frame, last_preview_mono)
 
                     # Pomiar FPS
                     fps_counter += 1
@@ -715,6 +733,7 @@ class CameraWorker(QThread):
                 fps_counter = 0
                 total_frames = 0
                 last_frame_mono = time.monotonic()
+                last_preview_mono = 0.0
 
                 while self._running and pipeline.isRunning():
                     if device.isClosed():
@@ -751,13 +770,7 @@ class CameraWorker(QThread):
                     self._latest_full_frame = full_frame
                     self._latest_frame_mutex.unlock()
 
-                    if self._try_acquire_preview_slot():
-                        fh, fw = full_frame.shape[:2]
-                        prev_w = 1280
-                        prev_h = int(round(prev_w * (fh / float(fw))))
-                        preview_frame = cv2.resize(full_frame, (prev_w, prev_h), interpolation=cv2.INTER_LINEAR)
-
-                        self.frame_ready.emit(full_frame, preview_frame)
+                    last_preview_mono = self._emit_preview_if_ready(full_frame, last_preview_mono)
 
                     fps_counter += 1
                     elapsed = time.monotonic() - fps_start

@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
+import time
 from typing import List, Optional, Tuple
 import numpy as np
 from PySide6.QtCore import QTimer, Qt, Signal, Slot
@@ -37,8 +38,9 @@ class MainWindow(QMainWindow):
     Główne okno aplikacji do kalibracji i monitorowania kodów kreskowych na liniach produkcyjnych
     z obsługą przemysłowych kamer Luxonis OAK oraz kamer internetowych USB (np. Logitech C270).
     """
-    _sig_detection_done = Signal(object, object)          # (DetectionResult, np.ndarray)
+    _sig_detection_done = Signal(object, object)          # (DetectionResult, Optional[np.ndarray])
     _sig_snapshot_saved = Signal(str, int, int, str, str) # (filename, session_cnt, dir_cnt, time_str, tag)
+    _sig_sys_metrics_ready = Signal(object, int)          # (SystemMetricsSnapshot, captures_dir_count)
 
     def __init__(self, storage_manager: StorageManager):
         super().__init__()
@@ -86,6 +88,10 @@ class MainWindow(QMainWindow):
         self._camera_disconnected: bool = False
         self._is_detecting: bool = False
         self._is_saving_auto: bool = False
+        self._last_scan_finished_mono: float = 0.0
+        self._last_scan_was_heavy: bool = False
+        self._is_collecting_sys_metrics: bool = False
+        self._cached_captures_dir_count: int = 0
         self._manual_zoom_norm: Optional[Tuple[float, float]] = None
 
         self._auto_save_active: bool = bool(self.config.get("auto_save_on_detection", False))
@@ -103,6 +109,10 @@ class MainWindow(QMainWindow):
         self._snapshot_executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="SnapshotSaveWorker",
+        )
+        self._monitor_executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="SysMonitorWorker",
         )
 
         # Utworzenie widżetów GUI
@@ -130,6 +140,7 @@ class MainWindow(QMainWindow):
 
         # Odświeżenie początkowego stanu UI
         total_in_dir = self.storage_manager.get_total_files_in_dir()
+        self._cached_captures_dir_count = total_in_dir
         self.batch_panel.update_capture_status(0, total_in_dir, "-", "brak")
         self.video_widget.set_photo_collection_status(self._auto_save_active, self._auto_save_mode, 0)
 
@@ -593,6 +604,7 @@ class MainWindow(QMainWindow):
         # Sygnały wewnętrzne asynchronicznych zadań
         self._sig_detection_done.connect(self._on_detection_done)
         self._sig_snapshot_saved.connect(self._on_snapshot_saved_ui)
+        self._sig_sys_metrics_ready.connect(self._on_sys_metrics_ready)
 
         # Sygnały z podglądu wideo (zmiana ROI myszką oraz punktu Zoom 1:1)
         self.video_widget.roi_changed.connect(self._on_roi_changed_from_video)
@@ -885,7 +897,7 @@ class MainWindow(QMainWindow):
     @Slot(float)
     def _on_interval_changed(self, interval_s: float) -> None:
         self._apply_detection_interval(interval_s)
-        self._schedule_config_save(immediate=True)
+        self._schedule_config_save(immediate=False)
 
     @Slot(float)
     def _apply_detection_interval(self, interval_s: float) -> None:
@@ -905,32 +917,56 @@ class MainWindow(QMainWindow):
         if self._latest_4k_frame is None or self._is_detecting or self._detect_executor is None:
             return
 
+        # Krótki oddech po ciężkim skanie fallbackowym zapobiega 100% saturacji CPU/GIL przy szybkich interwałach
+        if (
+            self.sender() is self.detect_timer
+            and self._last_scan_was_heavy
+            and (time.monotonic() - self._last_scan_finished_mono) < 0.12
+        ):
+            return
+
         self._is_detecting = True
-        frame_copy = self._latest_4k_frame.copy()
+        if self._auto_save_active:
+            frame_copy: Optional[np.ndarray] = self._latest_4k_frame.copy()
+            roi_payload: Optional[Tuple[np.ndarray, Tuple[int, int, int, int]]] = None
+        else:
+            frame_copy = None
+            roi_payload = self.barcode_engine.crop_roi(self._latest_4k_frame)
 
         self.video_widget.notify_scan_started()
         self.batch_panel.update_scanner_live_status("⏳ Analiza klatki (dekonwolucja Wienera + zxing)...", "scanning")
 
         try:
-            self._detect_executor.submit(self._worker_detect_and_verify, frame_copy)
+            self._detect_executor.submit(self._worker_detect_and_verify, frame_copy, roi_payload)
         except Exception as e:
             self._is_detecting = False
             self.video_widget.notify_scan_finished(DetectionResult())
             logger.error("Nie udało się zlecić analizy klatki: %s", e)
 
-    def _worker_detect_and_verify(self, frame: np.ndarray) -> None:
+    def _worker_detect_and_verify(
+        self,
+        frame: Optional[np.ndarray],
+        roi_payload: Optional[Tuple[np.ndarray, Tuple[int, int, int, int]]] = None,
+    ) -> None:
         """Wątek roboczy detekcji kodów kreskowych."""
         try:
-            result = self.barcode_engine.detect(frame)
+            if roi_payload is not None:
+                result = self.barcode_engine.detect_roi(roi_payload[0], roi_payload[1])
+            elif frame is not None:
+                result = self.barcode_engine.detect(frame)
+            else:
+                result = DetectionResult()
             self._sig_detection_done.emit(result, frame)
         except Exception as e:
             logger.error("Błąd podczas detekcji kodów: %s", e)
             self._sig_detection_done.emit(DetectionResult(), frame)
 
     @Slot(object, object)
-    def _on_detection_done(self, result: DetectionResult, analyzed_frame: np.ndarray) -> None:
+    def _on_detection_done(self, result: DetectionResult, analyzed_frame: Optional[np.ndarray]) -> None:
         """Odbiór wyników detekcji w wątku głównym GUI."""
         self._is_detecting = False
+        self._last_scan_finished_mono = time.monotonic()
+        self._last_scan_was_heavy = (result.duration_ms > 150.0)
         if self._camera_disconnected:
             return
         self._latest_detection_result = result
@@ -1011,8 +1047,10 @@ class MainWindow(QMainWindow):
                 save_tag = "detected"
 
         if should_save:
-            roi_crop = result.roi_crop if result.roi_crop is not None else analyzed_frame
-            self._save_snapshot_async(analyzed_frame, roi_crop, tag=save_tag)
+            full_to_save = analyzed_frame if analyzed_frame is not None else self._latest_4k_frame
+            if full_to_save is not None:
+                roi_crop = result.roi_crop if result.roi_crop is not None else full_to_save
+                self._save_snapshot_async(full_to_save, roi_crop, tag=save_tag)
 
         # Zwolnij odniesienie do wycinka ROI po obsłudze podglądu i ewentualnego zapisu
         result.roi_crop = None
@@ -1065,6 +1103,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str, int, int, str, str)
     def _on_snapshot_saved_ui(self, filename: str, sess_cnt: int, dir_cnt: int, time_str: str, tag: str) -> None:
+        self._cached_captures_dir_count = dir_cnt
         self.batch_panel.update_capture_status(sess_cnt, dir_cnt, time_str, filename)
         self.video_widget.notify_snapshot_saved(filename, sess_cnt, tag)
         self._sync_opc_captures_state(saved_count=sess_cnt, total_files=dir_cnt)
@@ -1129,17 +1168,12 @@ class MainWindow(QMainWindow):
             "total_scans": self.batch_manager.stats.total_frames_analyzed,
             "interval_s": self.camera_controls.interval_s,
             "opc_status": opc_status,
-            "captures_count": self.storage_manager.get_total_files_in_dir(),
+            "captures_count": self._cached_captures_dir_count,
         }
 
-    @Slot()
-    def _refresh_resource_monitor(self) -> None:
-        snap = self.system_monitor.collect(
-            extra_workers=[
-                ("CameraWorker", self.camera_worker),
-                ("OpcUaServerThread", self.opc_server),
-            ]
-        )
+    def _apply_sys_metrics_snapshot(self, snap, captures_dir_count: Optional[int] = None) -> None:
+        if captures_dir_count is not None:
+            self._cached_captures_dir_count = int(captures_dir_count)
         self.batch_panel.update_system_summary(
             snap.cpu_system_percent,
             snap.process_ram_mb,
@@ -1160,8 +1194,46 @@ class MainWindow(QMainWindow):
             self.resource_monitor_window.update_metrics(snap, app_info=self._collect_app_telemetry())
 
     @Slot()
+    def _refresh_resource_monitor(self) -> None:
+        snap = self.system_monitor.collect(
+            extra_workers=[
+                ("CameraWorker", self.camera_worker),
+                ("OpcUaServerThread", self.opc_server),
+            ]
+        )
+        dir_cnt = self.storage_manager.get_total_files_in_dir()
+        self._apply_sys_metrics_snapshot(snap, captures_dir_count=dir_cnt)
+
+    @Slot(object, int)
+    def _on_sys_metrics_ready(self, snap, dir_cnt: int) -> None:
+        self._is_collecting_sys_metrics = False
+        self._apply_sys_metrics_snapshot(snap, captures_dir_count=dir_cnt)
+
+    @Slot()
     def _on_sys_monitor_tick(self) -> None:
-        self._refresh_resource_monitor()
+        if self._is_collecting_sys_metrics or self._monitor_executor is None:
+            return
+        self._is_collecting_sys_metrics = True
+        cam_running = bool(self.camera_worker is not None and self.camera_worker.isRunning())
+        opc_running = bool(self.opc_server is not None and self.opc_server.isRunning())
+        extra_workers = [
+            ("CameraWorker", type("_StatusProxy", (), {"isRunning": staticmethod(lambda: cam_running)})()),
+            ("OpcUaServerThread", type("_StatusProxy", (), {"isRunning": staticmethod(lambda: opc_running)})()),
+        ]
+
+        def _collect_worker():
+            try:
+                snap = self.system_monitor.collect(extra_workers=extra_workers)
+                dir_cnt = self.storage_manager.get_total_files_in_dir()
+                self._sig_sys_metrics_ready.emit(snap, dir_cnt)
+            except Exception as e:
+                self._is_collecting_sys_metrics = False
+                logger.debug("Błąd zbierania telemetrii systemowej w tle: %s", e)
+
+        try:
+            self._monitor_executor.submit(_collect_worker)
+        except Exception:
+            self._is_collecting_sys_metrics = False
 
     @Slot()
     def _on_manual_snapshot(self) -> None:
@@ -1273,6 +1345,9 @@ class MainWindow(QMainWindow):
         if self._snapshot_executor is not None:
             self._snapshot_executor.shutdown(wait=True, cancel_futures=True)
             self._snapshot_executor = None
+        if self._monitor_executor is not None:
+            self._monitor_executor.shutdown(wait=True, cancel_futures=True)
+            self._monitor_executor = None
         if self.opc_server:
             self.opc_server.stop()
         event.accept()
