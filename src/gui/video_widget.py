@@ -143,18 +143,18 @@ class VideoWidget(QWidget):
         self.update()
 
     def notify_snapshot_saved(self, filename: str, saved_count: int, tag: str = "manual") -> None:
-        """Wyświetla powiadomienie i błysk na ekranie po zapisaniu zdjęcia na dysk."""
+        """Displays an on-screen toast and brief frame flash after saving an image."""
         self._saved_count_session = saved_count
         now = time.monotonic()
         if tag == "manual":
-            mode_lbl = "RĘCZNY"
+            mode_lbl = "MANUAL"
         elif tag == "interval":
-            mode_lbl = "AUTO-INTERWAŁ"
+            mode_lbl = "AUTO-INTERVAL"
         elif tag == "detected":
-            mode_lbl = "AUTO-KOD"
+            mode_lbl = "AUTO-DETECT"
         else:
             mode_lbl = "AUTO"
-        self._last_saved_toast_text = f"📸 ZAPISANO ZDJĘCIE #{saved_count} [{mode_lbl}]: {filename}"
+        self._last_saved_toast_text = f"📸 SAVED IMAGE #{saved_count} [{mode_lbl}]: {filename}"
         self._last_saved_toast_until = now + 2.2
         self._flash_until = now + 0.18
         if not self._anim_timer.isActive():
@@ -172,7 +172,7 @@ class VideoWidget(QWidget):
             self._anim_timer.stop()
         self.update()
 
-    def clear_stream(self, message: str = "Oczekiwanie na strumień z wybranej kamery...") -> None:
+    def clear_stream(self, message: str = "Waiting for video stream from selected camera...") -> None:
         """Czyści ostatnią klatkę i wyniki detekcji po odłączeniu kamery."""
         self._image = None
         self._barcodes = []
@@ -313,7 +313,7 @@ class VideoWidget(QWidget):
             is_warning = bool(self._disconnected_msg)
             painter.setPen(QColor(255, 175, 60) if is_warning else QColor(150, 150, 150))
             painter.setFont(self._font_disconnected)
-            msg = self._disconnected_msg or "Oczekiwanie na strumień z wybranej kamery..."
+            msg = self._disconnected_msg or "Waiting for video stream from selected camera..."
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, msg)
             return
 
@@ -356,7 +356,7 @@ class VideoWidget(QWidget):
         # Etykieta nagłówkowa ROI
         roi_w_px = int((rx2 - rx1) * self._full_w)
         roi_h_px = int((ry2 - ry1) * self._full_h)
-        roi_header_text = f"ROI: {roi_w_px}×{roi_h_px} px ({self._full_w}×{self._full_h}) (LPM: zmień ROI | PPM: Zoom 1:1)"
+        roi_header_text = f"ROI: {roi_w_px}×{roi_h_px} px ({self._full_w}×{self._full_h}) (LMB: resize ROI | RMB: Zoom 1:1)"
         painter.setFont(self._font_roi_hdr)
         hm = painter.fontMetrics()
         hw = hm.horizontalAdvance(roi_header_text) + 14
@@ -379,7 +379,7 @@ class VideoWidget(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(z_rect)
             painter.setFont(self._font_zoom_lbl)
-            z_lbl = "ZOOM 1:1 (Ręczny - 2xPPM reset)" if self._zoom_pinned_manually else "ZOOM 1:1"
+            z_lbl = "ZOOM 1:1 (Manual - 2xRMB reset)" if self._zoom_pinned_manually else "ZOOM 1:1"
             painter.drawText(z_rect.left() + 4, z_rect.bottom() - 4, z_lbl)
 
         # 4. Rysowanie tymczasowej ramki podczas przeciągania myszką
@@ -405,11 +405,11 @@ class VideoWidget(QWidget):
                 if idx == 0:
                     hints = []
                     if cand.brightness < 55:
-                        hints.append(f"Za ciemno ({cand.brightness:.0f}/255)")
+                        hints.append(f"Too dark ({cand.brightness:.0f}/255)")
                     if cand.sharpness < 60:
-                        hints.append("Nieostre")
-                    hint_str = " | ".join(hints) if hints else "Popraw kąt/oświetlenie"
-                    c_text = f"🔍 WYKRYTO OBSZAR KODU — {hint_str}"
+                        hints.append("Blurry")
+                    hint_str = " | ".join(hints) if hints else "Adjust angle/lighting"
+                    c_text = f"🔍 BARCODE CANDIDATE — {hint_str}"
 
                     painter.setFont(self._font_roi_hdr)
                     cm = painter.fontMetrics()
@@ -440,7 +440,7 @@ class VideoWidget(QWidget):
                 top_pt = poly_points[0]
                 label_text = f"✓ {item.text} [{item.format}]"
                 if not item.is_match:
-                    label_text = f"⚠ NIEZGODNY: {item.text} [{item.format}]"
+                    label_text = f"⚠ MISMATCH: {item.text} [{item.format}]"
 
                 painter.setFont(self._font_barcode_lbl)
                 metrics = painter.fontMetrics()
@@ -461,36 +461,36 @@ class VideoWidget(QWidget):
         hud_margin = 10
         hud_top = target_rect.top() + hud_margin
 
-        # 7A. Lewy banner HUD: Status szukania kodów kreskowych
+        # 7A. Top-left HUD banner: barcode scanner status
         if self._is_scanning_now or (0.0 <= self._scan_line_progress <= 0.4):
             scan_dot_color = QColor(0, 255, 255)
-            scan_state_txt = f"🔍 SZUKANIE KODU W TOKU... (Skan #{self._last_scan_id + 1})"
+            scan_state_txt = f"🔍 SCANNING IN PROGRESS... (Scan #{self._last_scan_id + 1})"
         elif self._scan_interval_s > 0:
             scan_dot_color = QColor(0, 230, 100)
             scan_state_txt = (
-                f"🔍 SZUKANIE KODÓW: AKTYWNE (co {self._scan_interval_s:.1f} s)  |  "
-                f"Skan #{self._last_scan_id} ({self._last_scan_ms:.0f} ms)"
+                f"🔍 SCANNER: ACTIVE (every {self._scan_interval_s:.1f} s)  |  "
+                f"Scan #{self._last_scan_id} ({self._last_scan_ms:.0f} ms)"
             )
         else:
             scan_dot_color = QColor(255, 170, 0)
-            scan_state_txt = f"⏸ SZUKANIE KODÓW: TRYB RĘCZNY  |  Wykonano skanów: {self._last_scan_id}"
+            scan_state_txt = f"⏸ SCANNER: MANUAL MODE  |  Scans completed: {self._last_scan_id}"
 
         if self._barcodes:
             codes_str = ", ".join(f"{b.text} ({b.format})" for b in self._barcodes)
-            sub_txt = f"✅ ODCZYTANO: {codes_str}"
+            sub_txt = f"✅ DECODED: {codes_str}"
             sub_color = QColor(0, 255, 120)
         elif self._candidates:
             c0 = self._candidates[0]
             sub_txt = (
-                f"⚠ WYKRYTO KANDYDATA KODU (Jasność: {c0.brightness:.0f}/255, Ostrość: {c0.sharpness:.0f}) "
-                f"— Zwiększ ekspozycję lub odsuń puszkę na >50 cm!"
+                f"⚠ BARCODE CANDIDATE (Brightness: {c0.brightness:.0f}/255, Sharpness: {c0.sharpness:.0f}) "
+                f"— Adjust exposure, focus, or lighting"
             )
             sub_color = QColor(255, 200, 50)
         else:
-            bright_warn = " (ZA CIEMNO! Zwiększ µs lub włącz Auto Exposure)" if 0 < self._roi_brightness < 55 else ""
+            bright_warn = " (TOO DARK! Increase µs or enable Auto Exposure)" if 0 < self._roi_brightness < 55 else ""
             sub_txt = (
-                f"Ostatni skan ({self._last_scan_time_str}): Brak kodu w ROI  |  "
-                f"Jasność ROI: {self._roi_brightness:.0f}/255{bright_warn}"
+                f"Last scan ({self._last_scan_time_str}): No barcode in ROI  |  "
+                f"ROI Brightness: {self._roi_brightness:.0f}/255{bright_warn}"
             )
             sub_color = QColor(255, 190, 70) if bright_warn else QColor(200, 210, 220)
 
@@ -515,15 +515,15 @@ class VideoWidget(QWidget):
         painter.setPen(sub_color)
         painter.drawText(left_hud_rect.left() + 12, left_hud_rect.top() + 38, sub_txt)
 
-        # 7B. Prawy banner HUD: Status Trybu Zbierania Zdjęć (Auto-Zapis)
+        # 7B. Top-right HUD banner: Image capture mode status
         if self._auto_save_active:
-            mode_desc = "co skan" if self._auto_save_mode == "interval" else "przy kodzie"
-            rec_txt = f"🔴 ZBIERANIE ZDJĘĆ: AKTYWNE ({mode_desc}) | Zapisano: {self._saved_count_session}"
+            mode_desc = "every scan" if self._auto_save_mode == "interval" else "on barcode"
+            rec_txt = f"🔴 CAPTURES: ACTIVE ({mode_desc}) | Saved: {self._saved_count_session}"
             rec_bg = QColor(140, 15, 15, 230)
             rec_border = QColor(255, 70, 70)
             rec_fg = QColor(255, 255, 255)
         else:
-            rec_txt = f"⚪ ZBIERANIE ZDJĘĆ: WYŁĄCZONE | Zapisano w sesji: {self._saved_count_session}"
+            rec_txt = f"⚪ CAPTURES: OFF | Session saved: {self._saved_count_session}"
             rec_bg = QColor(20, 24, 30, 210)
             rec_border = QColor(90, 95, 105)
             rec_fg = QColor(180, 185, 195)

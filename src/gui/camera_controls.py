@@ -21,18 +21,19 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from src.camera_stream import CameraDeviceInfo
+from src.camera_stream import CameraDeviceInfo, normalize_usb_stream_mode
 
 
 class CameraControls(QWidget):
     """
-    Panel sterowania wyborem aktywnej kamery, czasem naświetlania, czułością ISO,
-    częstotliwością dekodowania oraz współrzędnymi ROI w czasie rzeczywistym.
+    Control panel for active camera selection, exposure, ISO/gain,
+    USB focus and stream format/FPS, detection interval, and ROI coordinates.
     """
     camera_source_changed = Signal(object)              # CameraDeviceInfo
-    refresh_cameras_requested = Signal()                # Żądanie odświeżenia listy kamer
-    exposure_changed = Signal(int, int, bool)          # (exposure_us, iso, auto_exposure)
-    usb_focus_changed = Signal(bool, int)              # (autofocus, focus_val 0..255)
+    refresh_cameras_requested = Signal()                # Refresh connected camera list
+    exposure_changed = Signal(int, int, bool)           # (exposure_us, iso, auto_exposure)
+    usb_focus_changed = Signal(bool, int)               # (autofocus, focus_val 0..255)
+    usb_stream_mode_changed = Signal(str)               # 'mjpg_15', 'mjpg_30', 'yuyv_5'
     interval_changed = Signal(float)                    # interval in seconds
     trigger_detection_requested = Signal()              # manual scan request
     roi_inputs_changed = Signal(float, float, float, float)  # (x1, y1, x2, y2) in 0.0 - 1.0
@@ -48,6 +49,7 @@ class CameraControls(QWidget):
         initial_roi: Tuple[float, float, float, float] = (0.1, 0.2, 0.9, 0.8),
         initial_usb_autofocus: bool = True,
         initial_usb_focus: int = 0,
+        initial_usb_stream_mode: str = "mjpg_15",
         parent: Optional[QWidget] = None
     ):
         super().__init__(parent)
@@ -58,6 +60,7 @@ class CameraControls(QWidget):
         self.auto_exp = initial_auto_exp
         self.usb_autofocus = bool(initial_usb_autofocus)
         self.usb_focus = max(0, min(255, int(initial_usb_focus)))
+        self.usb_stream_mode = normalize_usb_stream_mode(initial_usb_stream_mode)
         self.interval_s = initial_interval_s
         self.roi = initial_roi
 
@@ -92,9 +95,9 @@ class CameraControls(QWidget):
         main_layout.setSpacing(3)
 
         # ==========================================
-        # 0. GRUPA: WYBÓR ŹRÓDŁA OBRAZU (KAMERA)
+        # 0. GROUP: VIDEO SOURCE SELECTION (CAMERA)
         # ==========================================
-        cam_group = QGroupBox("Wybór Źródła Obrazu (Kamera)")
+        cam_group = QGroupBox("Video Source Selection (Camera)")
         cam_layout = QVBoxLayout(cam_group)
         cam_layout.setContentsMargins(8, 4, 8, 4)
         cam_layout.setSpacing(2)
@@ -115,8 +118,8 @@ class CameraControls(QWidget):
         """)
         self.combo_cameras.currentIndexChanged.connect(self._on_camera_combo_changed)
 
-        self.btn_refresh_cameras = QPushButton("🔄 Odśwież")
-        self.btn_refresh_cameras.setToolTip("Wyszukaj ponownie podłączone kamery USB i Luxonis OAK")
+        self.btn_refresh_cameras = QPushButton("🔄 Refresh")
+        self.btn_refresh_cameras.setToolTip("Re-scan connected USB and Luxonis OAK cameras")
         self.btn_refresh_cameras.setMinimumHeight(28)
         self.btn_refresh_cameras.setStyleSheet("padding: 4px 10px; font-size: 11px; font-weight: bold;")
         self.btn_refresh_cameras.clicked.connect(self._on_refresh_clicked)
@@ -125,7 +128,7 @@ class CameraControls(QWidget):
         cam_row.addWidget(self.btn_refresh_cameras)
         cam_layout.addLayout(cam_row)
 
-        self.lbl_camera_desc = QLabel("Aktywne urządzenie: -")
+        self.lbl_camera_desc = QLabel("Active device: -")
         self.lbl_camera_desc.setWordWrap(True)
         self.lbl_camera_desc.setStyleSheet("color: #9aa6b2; font-size: 11px;")
         cam_layout.addWidget(self.lbl_camera_desc)
@@ -133,18 +136,18 @@ class CameraControls(QWidget):
         main_layout.addWidget(cam_group)
 
         # ==========================================
-        # 1. GRUPA: PARAMETRY EKSPOZYCJI I SENSORA
+        # 1. GROUP: CAMERA & EXPOSURE CONTROLS
         # ==========================================
-        exp_group = QGroupBox("Sterowanie Kamerą i Ekspozycją (Na Żywo)")
+        exp_group = QGroupBox("Camera & Exposure Controls (Live)")
         exp_layout = QVBoxLayout(exp_group)
         exp_layout.setContentsMargins(8, 4, 8, 4)
         exp_layout.setSpacing(3)
 
-        # Tryb ekspozycji
+        # Exposure mode
         mode_layout = QHBoxLayout()
         mode_layout.setSpacing(14)
-        self.radio_manual = QRadioButton("Manual Exposure (Kontrola µs)")
-        self.radio_auto = QRadioButton("Auto Exposure (Biurko / Jasny obraz)")
+        self.radio_manual = QRadioButton("Manual Exposure (µs Control)")
+        self.radio_auto = QRadioButton("Auto Exposure (Desk / Bright Scene)")
         if self.auto_exp:
             self.radio_auto.setChecked(True)
         else:
@@ -156,10 +159,10 @@ class CameraControls(QWidget):
         mode_layout.addStretch(1)
         exp_layout.addLayout(mode_layout)
 
-        # Czas ekspozycji (µs): Etykieta + Suwak + Pole liczbowe w jednym czytelnym rzędzie
+        # Exposure time (µs)
         exp_val_layout = QHBoxLayout()
         exp_val_layout.setSpacing(8)
-        lbl_exp = QLabel("Ekspozycja (µs):")
+        lbl_exp = QLabel("Exposure (µs):")
         lbl_exp.setMinimumWidth(98)
         exp_val_layout.addWidget(lbl_exp)
 
@@ -182,22 +185,22 @@ class CameraControls(QWidget):
         exp_val_layout.addWidget(self.spin_exp)
         exp_layout.addLayout(exp_val_layout)
 
-        # Siatka 2x4 szybkich presetów ekspozycji (Linia + Biurko) — nic nie jest ściskane
+        # 2x4 quick exposure presets grid
         presets_grid = QGridLayout()
         presets_grid.setSpacing(5)
-        presets_lbl = QLabel("Presety:")
+        presets_lbl = QLabel("Presets:")
         presets_lbl.setStyleSheet("color: #9aa6b2; font-size: 11px;")
         presets_grid.addWidget(presets_lbl, 0, 0, 2, 1, Qt.AlignmentFlag.AlignVCenter)
 
         preset_values = [100, 200, 500, 1000, 2000, 5000, 10000, 20000]
         for idx, val in enumerate(preset_values):
-            lbl = f"{val} µs" if val < 5000 else f"{val // 1000} ms (Biurko)"
+            lbl = f"{val} µs" if val < 5000 else f"{val // 1000} ms (Desk)"
             btn = QPushButton(lbl)
             btn.setMinimumHeight(26)
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.setToolTip(
-                f"Ustaw ręczną ekspozycję {val} µs"
-                + (" (tryb linii produkcyjnej)" if val <= 2000 else " (tryb biurkowy)")
+                f"Set manual exposure to {val} µs"
+                + (" (production line mode)" if val <= 2000 else " (desk mode)")
             )
             btn.clicked.connect(lambda checked=False, v=val: self.set_exposure_us(v))
             self._preset_buttons[val] = btn
@@ -206,13 +209,13 @@ class CameraControls(QWidget):
             presets_grid.addWidget(btn, row, col)
         exp_layout.addLayout(presets_grid)
 
-        # Czułość ISO (dla matryc z ręcznym wzmocnieniem, np. Luxonis IMX378)
+        # ISO / Gain sensitivity
         self.iso_container = QWidget()
         iso_val_layout = QHBoxLayout(self.iso_container)
         iso_val_layout.setContentsMargins(0, 0, 0, 0)
         iso_val_layout.setSpacing(8)
 
-        self.lbl_iso_title = QLabel("Czułość ISO (OAK-1):")
+        self.lbl_iso_title = QLabel("ISO Sensitivity (OAK-1):")
         self.lbl_iso_title.setMinimumWidth(145)
         iso_val_layout.addWidget(self.lbl_iso_title)
 
@@ -235,7 +238,7 @@ class CameraControls(QWidget):
 
         exp_layout.addWidget(self.iso_container)
 
-        # Ręczna ostrość (Focus) dla kamer USB UVC (np. Logitech C922 na linii puszkarskiej)
+        # Manual Focus for USB UVC cameras (e.g., Logitech C922)
         self.usb_focus_container = QWidget()
         focus_layout = QHBoxLayout(self.usb_focus_container)
         focus_layout.setContentsMargins(0, 0, 0, 0)
@@ -245,7 +248,7 @@ class CameraControls(QWidget):
         self.chk_usb_autofocus.setChecked(self.usb_autofocus)
         self.chk_usb_autofocus.setMinimumHeight(24)
         self.chk_usb_autofocus.setToolTip(
-            "Odznacz na linii produkcyjnej i ustaw stałą ostrość suwakiem (zapobiega pompowaniu ostrości w C922)."
+            "Uncheck on production line and set a fixed focus with the slider (prevents C922 focus hunting)."
         )
         self.chk_usb_autofocus.toggled.connect(self._on_usb_autofocus_toggled)
         focus_layout.addWidget(self.chk_usb_autofocus)
@@ -272,6 +275,35 @@ class CameraControls(QWidget):
         self._update_usb_focus_ui()
         exp_layout.addWidget(self.usb_focus_container)
 
+        # USB stream format / FPS selector (MJPG 15 FPS recommended for C922 + sharpest-frame selection)
+        self.usb_stream_container = QWidget()
+        stream_layout = QHBoxLayout(self.usb_stream_container)
+        stream_layout.setContentsMargins(0, 0, 0, 0)
+        stream_layout.setSpacing(8)
+
+        lbl_stream = QLabel("USB Stream:")
+        lbl_stream.setMinimumWidth(98)
+        stream_layout.addWidget(lbl_stream)
+
+        self.combo_usb_stream = QComboBox()
+        self.combo_usb_stream.setMinimumHeight(25)
+        self.combo_usb_stream.setToolTip(
+            "15 FPS MJPG lowers Orange Pi CPU load, improves JPEG frame bitrate, and supplies 3 frames per 0.2s scan for sharpest-frame picking."
+        )
+        for label, mode_key in [
+            ("1080p @ 15 FPS (MJPG — Recommended)", "mjpg_15"),
+            ("1080p @ 30 FPS (MJPG — High Rate)", "mjpg_30"),
+            ("1080p @ 5 FPS (YUYV — Uncompressed)", "yuyv_5"),
+        ]:
+            self.combo_usb_stream.addItem(label, mode_key)
+        for idx in range(self.combo_usb_stream.count()):
+            if self.combo_usb_stream.itemData(idx) == self.usb_stream_mode:
+                self.combo_usb_stream.setCurrentIndex(idx)
+                break
+        self.combo_usb_stream.currentIndexChanged.connect(self._on_usb_stream_mode_changed)
+        stream_layout.addWidget(self.combo_usb_stream, stretch=1)
+        exp_layout.addWidget(self.usb_stream_container)
+
         self.slider_exp.setEnabled(not self.auto_exp)
         self.spin_exp.setEnabled(not self.auto_exp)
         self._update_preset_highlights()
@@ -279,23 +311,23 @@ class CameraControls(QWidget):
         main_layout.addWidget(exp_group)
 
         # ==========================================
-        # 2. GRUPA: CZĘSTOTLIWOŚĆ DEKODOWANIA
+        # 2. GROUP: BARCODE DETECTION SCHEDULE
         # ==========================================
-        scan_group = QGroupBox("Harmonogram Detekcji Kodów (zxing-cpp)")
+        scan_group = QGroupBox("Barcode Detection Schedule (zxing-cpp)")
         scan_layout = QHBoxLayout(scan_group)
         scan_layout.setContentsMargins(8, 4, 8, 4)
         scan_layout.setSpacing(8)
 
-        scan_layout.addWidget(QLabel("Interwał:"))
+        scan_layout.addWidget(QLabel("Interval:"))
         self.combo_interval = QComboBox()
         self.combo_interval.setMinimumHeight(25)
         self.intervals = [
-            ("Co 0.2 s (5 FPS - Szybki)", 0.2),
-            ("Co 0.5 s (2 FPS)", 0.5),
-            ("Co 1.0 s (1 FPS - Zalecany)", 1.0),
-            ("Co 2.0 s", 2.0),
-            ("Co 5.0 s", 5.0),
-            ("Tylko ręcznie", 0.0),
+            ("Every 0.2 s (5 FPS - Fast)", 0.2),
+            ("Every 0.5 s (2 FPS)", 0.5),
+            ("Every 1.0 s (1 FPS - Recommended)", 1.0),
+            ("Every 2.0 s", 2.0),
+            ("Every 5.0 s", 5.0),
+            ("Manual only", 0.0),
         ]
         for label, val in self.intervals:
             self.combo_interval.addItem(label, val)
@@ -308,7 +340,7 @@ class CameraControls(QWidget):
         self.combo_interval.currentIndexChanged.connect(self._on_interval_changed)
         scan_layout.addWidget(self.combo_interval, stretch=1)
 
-        self.btn_scan_now = QPushButton("🔍 Szukaj kodów teraz")
+        self.btn_scan_now = QPushButton("🔍 Scan Now")
         self.btn_scan_now.setMinimumHeight(26)
         self.btn_scan_now.setStyleSheet(
             "QPushButton { background-color: #007acc; border: 1px solid #33aaff; color: white; "
@@ -322,9 +354,9 @@ class CameraControls(QWidget):
         main_layout.addWidget(scan_group)
 
         # ==========================================
-        # 3. GRUPA: PRECYZYJNA KONTROLA OBSZARU ROI
+        # 3. GROUP: ACTIVE ROI COORDINATES
         # ==========================================
-        roi_group = QGroupBox("Granice Aktywnego Kadru (ROI %)")
+        roi_group = QGroupBox("Active Region of Interest (ROI %)")
         roi_layout = QHBoxLayout(roi_group)
         roi_layout.setContentsMargins(8, 4, 8, 4)
         roi_layout.setSpacing(6)
@@ -339,8 +371,8 @@ class CameraControls(QWidget):
             roi_layout.addWidget(QLabel(lbl_txt))
             roi_layout.addWidget(spin, stretch=1)
 
-        self.btn_reset_roi = QPushButton("↺ Domyślne")
-        self.btn_reset_roi.setToolTip("Przywróć domyślne granice ROI (10%, 20% - 90%, 80%)")
+        self.btn_reset_roi = QPushButton("↺ Default")
+        self.btn_reset_roi.setToolTip("Restore default ROI bounds (10%, 20% - 90%, 80%)")
         self.btn_reset_roi.setMinimumHeight(25)
         self.btn_reset_roi.setStyleSheet("padding: 3px 8px; font-size: 11px; font-weight: bold;")
         self.btn_reset_roi.clicked.connect(self._on_reset_roi_clicked)
@@ -396,13 +428,14 @@ class CameraControls(QWidget):
         self._block_signals = False
 
     def _update_camera_mode_ui(self, dev: CameraDeviceInfo) -> None:
-        """Dostosowuje kontrolki do typu wybranej kamery (Luxonis vs USB)."""
+        """Adapts controls to the selected camera type (Luxonis vs USB)."""
         is_luxonis = (dev.device_type == "luxonis")
         self.iso_container.setEnabled(is_luxonis or (not self.auto_exp))
         self.usb_focus_container.setVisible(not is_luxonis)
+        self.usb_stream_container.setVisible(not is_luxonis)
         if is_luxonis:
-            self.lbl_camera_desc.setText(f"Przemysłowa OAK-1 (DepthAI, MxID: {dev.mxid or 'Auto'})")
-            self.lbl_iso_title.setText("Czułość ISO (IMX378):")
+            self.lbl_camera_desc.setText(f"Industrial OAK-1 (DepthAI, MxID: {dev.mxid or 'Auto'})")
+            self.lbl_iso_title.setText("ISO Sensitivity (IMX378):")
             self.lbl_iso_title.setStyleSheet("color: #e0e0e0;")
         else:
             if sys.platform.startswith("linux"):
@@ -410,7 +443,7 @@ class CameraControls(QWidget):
                 self.lbl_camera_desc.setText(f"{dev.name} (V4L2 / OpenCV: {backend_lbl})")
             else:
                 self.lbl_camera_desc.setText(f"{dev.name} (DirectShow / OpenCV #{dev.index})")
-            self.lbl_iso_title.setText("Czułość ISO / Gain (USB):")
+            self.lbl_iso_title.setText("ISO / Gain (USB):")
             self.lbl_iso_title.setStyleSheet("color: #e0e0e0;" if not self.auto_exp else "color: #6d7681;")
 
     def _on_camera_combo_changed(self, index: int) -> None:
@@ -552,10 +585,10 @@ class CameraControls(QWidget):
 
     def _update_usb_focus_ui(self) -> None:
         if self.usb_autofocus:
-            self.chk_usb_autofocus.setText("Auto Focus (USB): WŁ.")
+            self.chk_usb_autofocus.setText("Auto Focus (USB): ON")
             self.chk_usb_autofocus.setStyleSheet("color: #00ddff; font-weight: bold;")
         else:
-            self.chk_usb_autofocus.setText("Auto Focus (USB): WYŁ.")
+            self.chk_usb_autofocus.setText("Auto Focus (USB): OFF")
             self.chk_usb_autofocus.setStyleSheet("color: #e8eef4; font-weight: normal;")
         self.slider_usb_focus.setEnabled(not self.usb_autofocus)
         self.spin_usb_focus.setEnabled(not self.usb_autofocus)
@@ -584,6 +617,13 @@ class CameraControls(QWidget):
         self.slider_usb_focus.setValue(val)
         self._block_signals = False
         self.usb_focus_changed.emit(self.usb_autofocus, self.usb_focus)
+
+    def _on_usb_stream_mode_changed(self) -> None:
+        if self._block_signals:
+            return
+        mode = normalize_usb_stream_mode(str(self.combo_usb_stream.currentData()))
+        self.usb_stream_mode = mode
+        self.usb_stream_mode_changed.emit(mode)
 
     def _on_interval_changed(self) -> None:
         val = self.combo_interval.currentData()

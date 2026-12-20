@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 import zxingcpp
@@ -86,6 +86,82 @@ class BarcodeEngine:
     def set_roi(self, x1: float, y1: float, x2: float, y2: float) -> None:
         """Aktualizacja aktywnego obszaru zainteresowania (ROI)."""
         self.roi_normalized = self._validate_roi((x1, y1, x2, y2))
+
+    def set_max_fallback_ms(self, max_fallback_ms: float) -> None:
+        """Updates the fallback time budget (useful to keep 5 FPS scans responsive)."""
+        self.max_fallback_ms = max(80.0, float(max_fallback_ms))
+
+    @staticmethod
+    def compute_raw_sharpness(roi_img: np.ndarray) -> float:
+        """
+        Computes raw edge sharpness inside an ROI WITHOUT contrast stretching (NORM_MINMAX),
+        so empty low-contrast frames do not amplify noise above real objects.
+        """
+        if roi_img is None or roi_img.size == 0 or roi_img.shape[0] < 8 or roi_img.shape[1] < 8:
+            return 0.0
+        gray = cv2.cvtColor(roi_img, cv2.COLOR_BGR2GRAY) if roi_img.ndim == 3 else roi_img
+        if max(gray.shape[:2]) > 1200:
+            gray = cv2.resize(gray, (0, 0), fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        den = cv2.GaussianBlur(gray, (3, 3), 0.8)
+        return float(cv2.Laplacian(den, cv2.CV_64F).var())
+
+    def select_sharpest_frame(
+        self,
+        frames: Sequence[np.ndarray],
+    ) -> Tuple[Optional[np.ndarray], Tuple[int, int, int, int], float]:
+        """
+        From a sequence of recent frames (oldest -> newest), selects the frame whose ROI
+        has the highest raw sharpness score and returns (best_frame_ref, roi_bounds_px, score).
+        """
+        if not frames:
+            return None, (0, 0, 0, 0), 0.0
+
+        h0, w0 = frames[-1].shape[:2]
+        x1, y1, x2, y2 = self.get_roi_pixels(w0, h0)
+        bounds = (x1, y1, x2, y2)
+
+        if len(frames) == 1:
+            return frames[0], bounds, 0.0
+
+        best_frame: Optional[np.ndarray] = None
+        best_score: float = -1.0
+        for frm in frames:
+            if frm is None or frm.size == 0:
+                continue
+            fh, fw = frm.shape[:2]
+            if fh != h0 or fw != w0:
+                fx1, fy1, fx2, fy2 = self.get_roi_pixels(fw, fh)
+                sub = frm[fy1:fy2, fx1:fx2]
+                cur_bounds = (fx1, fy1, fx2, fy2)
+            else:
+                sub = frm[y1:y2, x1:x2]
+                cur_bounds = bounds
+            if sub.size == 0:
+                continue
+            score = self.compute_raw_sharpness(sub)
+            # '>=' prefers the newer frame on exact ties
+            if best_frame is None or score >= best_score:
+                best_score = score
+                best_frame = frm
+                bounds = cur_bounds
+
+        if best_frame is None:
+            return None, (0, 0, 0, 0), 0.0
+        return best_frame, bounds, max(0.0, best_score)
+
+    def select_sharpest_roi_crop(
+        self,
+        frames: Sequence[np.ndarray],
+    ) -> Tuple[Optional[np.ndarray], Tuple[int, int, int, int], float]:
+        """
+        From a sequence of recent frames (oldest -> newest), selects the frame whose ROI
+        has the highest raw sharpness score and returns (roi_crop_copy, roi_bounds_px, score).
+        """
+        best_frame, bounds, score = self.select_sharpest_frame(frames)
+        if best_frame is None:
+            return None, (0, 0, 0, 0), 0.0
+        x1, y1, x2, y2 = bounds
+        return best_frame[y1:y2, x1:x2].copy(), bounds, score
 
     def get_roi_pixels(self, frame_w: int, frame_h: int) -> Tuple[int, int, int, int]:
         """Zwraca współrzędne pikselowe ROI (x1, y1, x2, y2)."""
@@ -279,7 +355,7 @@ class BarcodeEngine:
         gx_full = np.abs(cv2.Sobel(gray_roi, cv2.CV_32F, 1, 0, ksize=3))
         gy_full = np.abs(cv2.Sobel(gray_roi, cv2.CV_32F, 0, 1, ksize=3))
 
-        scale = 0.25 if max(h, w) > 1200 else (0.5 if max(h, w) > 600 else 1.0)
+        scale = 0.25 if max(h, w) > 2000 else (0.5 if max(h, w) > 750 else 1.0)
         if scale != 1.0:
             gx = cv2.resize(gx_full, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
             gy = cv2.resize(gy_full, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
@@ -288,14 +364,14 @@ class BarcodeEngine:
 
         raw_candidates: List[CandidateBox] = []
         seen_rects: List[Tuple[int, int, int, int]] = []
-        min_dim = max(12, int(45 * scale))
-        min_area = max(200, int(2500 * (scale ** 2)))
+        min_dim = max(10, int(26 * scale))
+        min_area = max(140, int(1500 * (scale ** 2)))
         max_area = int(650000 * (scale ** 2))
         inv_s = 1.0 / scale
 
         kw_long = max(9, int(30 * scale) | 1)
         kw_short = max(3, int(6 * scale) | 1)
-        open_dim = max(3, int(14 * scale) | 1)
+        open_dim = max(3, int(10 * scale) | 1)
         open_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (open_dim, open_dim))
 
         for orient, diff, ksize in [
@@ -391,20 +467,25 @@ class BarcodeEngine:
         offset_y: int,
         rx1: int,
         ry1: int,
+        orient: Optional[str] = None,
         deadline: Optional[float] = None,
     ) -> List[BarcodeItem]:
-        """Szybka próba wzmocnienia (CLAHE + upscaling 2x + Unsharp Mask) przed ciężką dekonwolucją FFT."""
-        if sub_gray.size == 0 or sub_gray.shape[0] < 20 or sub_gray.shape[1] < 20:
+        """Fast enhancement attempt (CLAHE + 2x upscaling + Unsharp Mask) before FFT Wiener deconvolution."""
+        orig_h, orig_w = sub_gray.shape[:2]
+        if sub_gray.size == 0 or orig_h < 20 or orig_w < 20:
             return []
 
-        norm = cv2.normalize(sub_gray, None, 0, 255, cv2.NORM_MINMAX)
+        rot90 = (orient == "H")
+        work = cv2.rotate(sub_gray, cv2.ROTATE_90_CLOCKWISE) if rot90 else sub_gray
+        norm = cv2.normalize(work, None, 0, 255, cv2.NORM_MINMAX)
         norm_clahe = self._clahe.apply(norm)
 
         variants = [(norm_clahe, 1.0)]
-        if max(sub_gray.shape[:2]) < 950:
+        if max(work.shape[:2]) < 950:
             up2 = cv2.resize(norm_clahe, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
             variants.append((up2, 0.5))
 
+        try_rot = orient is None
         for img, inv_scale in variants:
             if deadline is not None and time.perf_counter() > deadline:
                 return []
@@ -416,14 +497,23 @@ class BarcodeEngine:
                         return []
                     sub_res = zxingcpp.read_barcodes(
                         prep,
-                        try_rotate=True,
+                        try_rotate=try_rot,
                         try_downscale=(inv_scale >= 1.0),
                         try_invert=True,
                         binarizer=binarizer
                     )
                     if sub_res:
                         items = self._convert_zxing_results(
-                            sub_res, offset_x, offset_y, rx1, ry1, scale_x=inv_scale, scale_y=inv_scale
+                            sub_res,
+                            offset_x,
+                            offset_y,
+                            rx1,
+                            ry1,
+                            scale_x=inv_scale,
+                            scale_y=inv_scale,
+                            rotated_90_cw=rot90,
+                            orig_sub_w=orig_w,
+                            orig_sub_h=orig_h,
                         )
                         if items:
                             return items
@@ -463,7 +553,7 @@ class BarcodeEngine:
         F = np.fft.rfft(g2, axis=1)
         freqs = np.fft.rfftfreq(w2)
 
-        for sigma in (1.7, 2.2, 2.8, 1.4):
+        for sigma in (1.6, 2.0, 2.6, 1.3):
             H = np.exp(-2.0 * (np.pi ** 2) * (sigma ** 2) * (freqs ** 2))
             for snr in (0.01, 0.02, 0.005):
                 if deadline is not None and time.perf_counter() > deadline:
@@ -542,6 +632,20 @@ class BarcodeEngine:
         den_s = cv2.GaussianBlur(norm_s, (5, 5), 1.2)
         roi_sharpness = float(cv2.Laplacian(den_s, cv2.CV_64F).var())
 
+        # Skip heavy decoding stages on completely flat empty frames (e.g., blank conveyor belt)
+        if (float(gray.max()) - float(gray.min())) < 10.0:
+            return DetectionResult(
+                barcodes=[],
+                candidates=[],
+                duration_ms=(time.perf_counter() - t_start) * 1000.0,
+                timestamp=time.time(),
+                roi_crop=roi_crop,
+                roi_bounds_px=(rx1, ry1, rx2, ry2),
+                roi_brightness=roi_brightness,
+                roi_sharpness=roi_sharpness,
+                scan_id=scan_id,
+            )
+
         # ETAP 1: Szybki odczyt na natywnej skali szarości
         raw_results = zxingcpp.read_barcodes(
             gray,
@@ -574,7 +678,9 @@ class BarcodeEngine:
             for cand, sub, px1, py1 in padded_subs:
                 if time.perf_counter() > fallback_deadline:
                     break
-                fast_items = self._enhance_and_read_fast(sub, px1, py1, rx1, ry1, deadline=fallback_deadline)
+                fast_items = self._enhance_and_read_fast(
+                    sub, px1, py1, rx1, ry1, orient=cand.orientation, deadline=fallback_deadline
+                )
                 if fast_items:
                     items.extend(fast_items)
                     break
@@ -599,8 +705,8 @@ class BarcodeEngine:
                         items.extend(wiener_items)
                         break
 
-        # ETAP 3: Jeśli nadal brak odczytu i mieścimy się w budżecie, CLAHE + GlobalHistogram na ROI
-        if not items and time.perf_counter() < fallback_deadline:
+        # ETAP 3: Jeśli nadal brak odczytu i mieścimy się w budżecie, CLAHE + GlobalHistogram na ROI (pomijamy przy płaskim tle)
+        if not items and time.perf_counter() < fallback_deadline and (candidates or float(small_sharp.std()) >= 4.5):
             scale_c = 0.6 if max(gray.shape[:2]) > 1400 else 1.0
             gray_scaled = cv2.resize(gray, (0, 0), fx=scale_c, fy=scale_c, interpolation=cv2.INTER_AREA) if scale_c != 1.0 else gray
             clahe_gray = self._clahe.apply(gray_scaled)

@@ -62,11 +62,11 @@ class TelemetryChartWidget(QWidget):
             painter.setPen(QColor("#6d7b8c"))
             painter.drawText(rect.left() + 4, y + 4, f"{pct}%")
 
-        # Legenda na górze
+        # Legend at top
         legend_items = [
-            ("CPU System", QColor("#00ddff")),
-            ("CPU Proces", QColor("#00ee88")),
-            ("RAM System", QColor("#ffaa33")),
+            ("System CPU", QColor("#00ddff")),
+            ("Process CPU", QColor("#00ee88")),
+            ("System RAM", QColor("#ffaa33")),
         ]
         lx = plot.left()
         painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
@@ -146,7 +146,7 @@ class ResourceMonitorWindow(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent, Qt.WindowType.Window)
-        self.setWindowTitle("Monitor Zasobów Systemu i Wątków — Barcode Verifier")
+        self.setWindowTitle("System Resources & Threads Monitor — Barcode Verifier")
         self.resize(820, 720)
         self.setMinimumSize(680, 540)
         self._paused = False
@@ -216,11 +216,11 @@ class ResourceMonitorWindow(QWidget):
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
 
-        self.lbl_platform = QLabel("Platforma: - | Uptime: 00:00")
+        self.lbl_platform = QLabel("Platform: - | Uptime: 00:00")
         self.lbl_platform.setStyleSheet("color: #9fb0c2; font-weight: bold;")
         top_bar.addWidget(self.lbl_platform, stretch=1)
 
-        top_bar.addWidget(QLabel("Odświeżanie:"))
+        top_bar.addWidget(QLabel("Refresh:"))
         self.combo_rate = QComboBox()
         for label, ms in [("0.5 s", 500), ("1.0 s", 1000), ("2.0 s", 2000), ("5.0 s", 5000)]:
             self.combo_rate.addItem(label, ms)
@@ -228,36 +228,36 @@ class ResourceMonitorWindow(QWidget):
         self.combo_rate.currentIndexChanged.connect(self._on_rate_changed)
         top_bar.addWidget(self.combo_rate)
 
-        self.btn_pause = QPushButton("⏸ Pauza")
+        self.btn_pause = QPushButton("⏸ Pause")
         self.btn_pause.setCheckable(True)
         self.btn_pause.toggled.connect(self._on_pause_toggled)
         top_bar.addWidget(self.btn_pause)
 
-        self.btn_refresh_now = QPushButton("🔄 Odśwież")
+        self.btn_refresh_now = QPushButton("🔄 Refresh")
         self.btn_refresh_now.clicked.connect(self.refresh_requested.emit)
         top_bar.addWidget(self.btn_refresh_now)
 
         root.addLayout(top_bar)
 
-        # Sekcja CPU + Wykres
-        cpu_group = QGroupBox("Procesor (CPU) i Historia Obciążenia")
+        # CPU + Chart
+        cpu_group = QGroupBox("Processor (CPU) & Load History")
         cpu_layout = QVBoxLayout(cpu_group)
         cpu_layout.setSpacing(6)
 
         cpu_grid = QGridLayout()
         cpu_grid.setSpacing(6)
 
-        cpu_grid.addWidget(QLabel("CPU System (całkowite):"), 0, 0)
+        cpu_grid.addWidget(QLabel("System CPU (total):"), 0, 0)
         self.bar_cpu_sys = _make_progress_bar("#00aadd")
         cpu_grid.addWidget(self.bar_cpu_sys, 0, 1)
 
-        cpu_grid.addWidget(QLabel("CPU Proces (ta aplikacja):"), 1, 0)
+        cpu_grid.addWidget(QLabel("Process CPU (this app):"), 1, 0)
         self.bar_cpu_proc = _make_progress_bar("#00b86b")
         cpu_grid.addWidget(self.bar_cpu_proc, 1, 1)
 
         cpu_layout.addLayout(cpu_grid)
 
-        self.lbl_cpu_details = QLabel("Rdzenie: - | Proces (1 rdzeń): -% | Load / Temp: -")
+        self.lbl_cpu_details = QLabel("Cores: - | Process (1 core): -% | Load / Temp: -")
         self.lbl_cpu_details.setStyleSheet("color: #b7c4d1; font-size: 11px;")
         cpu_layout.addWidget(self.lbl_cpu_details)
 
@@ -276,21 +276,21 @@ class ResourceMonitorWindow(QWidget):
         mid_row = QHBoxLayout()
         mid_row.setSpacing(8)
 
-        mem_group = QGroupBox("Pamięć RAM i Przestrzeń Dyskowa")
+        mem_group = QGroupBox("RAM & Disk Space")
         mem_layout = QVBoxLayout(mem_group)
         mem_layout.setSpacing(6)
 
-        self.lbl_ram_sys = QLabel("RAM System: - / - MB")
+        self.lbl_ram_sys = QLabel("System RAM: - / - MB")
         self.lbl_ram_sys.setStyleSheet("font-weight: bold;")
         mem_layout.addWidget(self.lbl_ram_sys)
         self.bar_ram_sys = _make_progress_bar("#d98218")
         mem_layout.addWidget(self.bar_ram_sys)
 
-        self.lbl_ram_proc = QLabel("RAM Aplikacji (RSS): - MB | Wirtualna: - MB")
+        self.lbl_ram_proc = QLabel("App RAM (RSS): - MB | Virtual: - MB")
         self.lbl_ram_proc.setStyleSheet("color: #7ee787; font-weight: bold;")
         mem_layout.addWidget(self.lbl_ram_proc)
 
-        self.lbl_swap_disk = QLabel("Swap: - | Dysk (captures): -")
+        self.lbl_swap_disk = QLabel("Swap: - | Disk (captures): -")
         self.lbl_swap_disk.setWordWrap(True)
         self.lbl_swap_disk.setStyleSheet("color: #b7c4d1; font-size: 11px;")
         mem_layout.addWidget(self.lbl_swap_disk)
@@ -298,14 +298,14 @@ class ResourceMonitorWindow(QWidget):
 
         mid_row.addWidget(mem_group, stretch=1)
 
-        app_group = QGroupBox("Potok Wizyjny i Usługi Aplikacji")
+        app_group = QGroupBox("Vision Pipeline & App Services")
         app_layout = QVBoxLayout(app_group)
         app_layout.setSpacing(5)
 
-        self.lbl_app_cam = QLabel("Kamera: - | FPS: 0.0")
-        self.lbl_app_scan = QLabel("Dekoder (zxing-cpp): - ms | Przeanalizowano: 0")
-        self.lbl_app_opc = QLabel("Serwer OPC UA: -")
-        self.lbl_app_gc = QLabel("Pliki captures: 0 | Python GC: -")
+        self.lbl_app_cam = QLabel("Camera: - | FPS: 0.0")
+        self.lbl_app_scan = QLabel("Decoder (zxing-cpp): - ms | Analyzed: 0")
+        self.lbl_app_opc = QLabel("OPC UA Server: -")
+        self.lbl_app_gc = QLabel("Capture files: 0 | Python GC: -")
 
         for lbl in (self.lbl_app_cam, self.lbl_app_scan, self.lbl_app_opc, self.lbl_app_gc):
             lbl.setWordWrap(True)
@@ -316,19 +316,19 @@ class ResourceMonitorWindow(QWidget):
         mid_row.addWidget(app_group, stretch=1)
         root.addLayout(mid_row)
 
-        # Sekcja wątków
-        thr_group = QGroupBox("Aktywne Wątki Procesu (Threads)")
+        # Threads section
+        thr_group = QGroupBox("Active Process Threads")
         thr_layout = QVBoxLayout(thr_group)
         thr_layout.setSpacing(6)
 
         self.lbl_threads_summary = QLabel(
-            "Wątki OS (cały proces): - | Wątki Pythona / QThread: - | Natywne C++/Qt/DepthAI: -"
+            "OS threads (entire process): - | Python / QThread: - | Native C++/Qt/DepthAI: -"
         )
         self.lbl_threads_summary.setStyleSheet("color: #00ddff; font-weight: bold; font-size: 11px;")
         thr_layout.addWidget(self.lbl_threads_summary)
 
         self.tbl_threads = QTableWidget(0, 4)
-        self.tbl_threads.setHorizontalHeaderLabels(["Nazwa wątku", "Typ", "ID (TID)", "Rola w aplikacji"])
+        self.tbl_threads.setHorizontalHeaderLabels(["Thread Name", "Type", "ID (TID)", "App Role"])
         self.tbl_threads.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.tbl_threads.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.tbl_threads.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
@@ -378,7 +378,7 @@ class ResourceMonitorWindow(QWidget):
 
     def _on_pause_toggled(self, paused: bool) -> None:
         self._paused = paused
-        self.btn_pause.setText("▶ Wznów" if paused else "⏸ Pauza")
+        self.btn_pause.setText("▶ Resume" if paused else "⏸ Pause")
         if paused:
             self._refresh_timer.stop()
         elif self.isVisible():
@@ -386,9 +386,9 @@ class ResourceMonitorWindow(QWidget):
             self.refresh_requested.emit()
 
     def update_metrics(self, snap: SystemMetricsSnapshot, app_info: Optional[Dict[str, object]] = None) -> None:
-        """Aktualizuje wszystkie wskaźniki i wykres w oknie monitora zasobów."""
+        """Updates all indicators and charts in the resource monitor window."""
         self.lbl_platform.setText(
-            f"System: {snap.platform_label} | Telemetria: {snap.backend_name} | Czas pracy: {_format_uptime(snap.uptime_s)}"
+            f"System: {snap.platform_label} | Backend: {snap.backend_name} | Uptime: {_format_uptime(snap.uptime_s)}"
         )
 
         # CPU
@@ -397,19 +397,19 @@ class ResourceMonitorWindow(QWidget):
 
         self.bar_cpu_proc.setValue(int(round(min(100.0, snap.cpu_process_percent))))
         self.bar_cpu_proc.setFormat(
-            f"{snap.cpu_process_percent:.1f}% systemu ({snap.cpu_process_raw_percent:.1f}% z 1 rdzenia)"
+            f"{snap.cpu_process_percent:.1f}% system ({snap.cpu_process_raw_percent:.1f}% of 1 core)"
         )
 
-        core_desc = f"Rdzenie logiczne: {snap.cpu_count_logical}"
+        core_desc = f"Logical cores: {snap.cpu_count_logical}"
         if snap.cpu_count_physical:
-            core_desc += f" (fizyczne: {snap.cpu_count_physical})"
+            core_desc += f" (physical: {snap.cpu_count_physical})"
         extra_parts = [core_desc]
         if snap.load_avg is not None:
             extra_parts.append(
                 f"Load Avg: {snap.load_avg[0]:.2f}, {snap.load_avg[1]:.2f}, {snap.load_avg[2]:.2f}"
             )
         if snap.cpu_temp_c is not None:
-            extra_parts.append(f"Temp CPU: {snap.cpu_temp_c:.1f} °C")
+            extra_parts.append(f"CPU Temp: {snap.cpu_temp_c:.1f} °C")
         self.lbl_cpu_details.setText(" | ".join(extra_parts))
 
         if snap.cpu_per_core:
@@ -421,29 +421,29 @@ class ResourceMonitorWindow(QWidget):
 
         self.chart.push_sample(snap.cpu_system_percent, snap.cpu_process_percent, snap.ram_percent)
 
-        # RAM i dysk
+        # RAM and disk
         ram_used_gb = snap.ram_used_mb / 1024.0
         ram_tot_gb = snap.ram_total_mb / 1024.0
         ram_avail_gb = snap.ram_available_mb / 1024.0
         self.lbl_ram_sys.setText(
-            f"RAM System: {ram_used_gb:.2f} / {ram_tot_gb:.2f} GB (Wolne: {ram_avail_gb:.2f} GB)"
+            f"System RAM: {ram_used_gb:.2f} / {ram_tot_gb:.2f} GB (Free: {ram_avail_gb:.2f} GB)"
         )
         self.bar_ram_sys.setValue(int(round(snap.ram_percent)))
         self.bar_ram_sys.setFormat(f"{snap.ram_percent:.1f}% ({snap.ram_used_mb:.0f} MB)")
 
         self.lbl_ram_proc.setText(
-            f"RAM Procesu (RSS): {snap.process_ram_mb:.1f} MB | Commit / VMS: {snap.process_vms_mb:.1f} MB"
+            f"Process RAM (RSS): {snap.process_ram_mb:.1f} MB | Commit / VMS: {snap.process_vms_mb:.1f} MB"
         )
 
         swap_txt = (
             f"Swap: {snap.swap_used_mb:.0f}/{snap.swap_total_mb:.0f} MB ({snap.swap_percent:.0f}%)"
             if snap.swap_total_mb > 0
-            else "Swap: brak / nieużywany"
+            else "Swap: none / unused"
         )
-        disk_txt = f"Dysk (captures): wolne {snap.disk_free_gb:.1f} GB z {snap.disk_total_gb:.1f} GB ({snap.disk_used_percent:.0f}%)"
+        disk_txt = f"Disk (captures): free {snap.disk_free_gb:.1f} GB of {snap.disk_total_gb:.1f} GB ({snap.disk_used_percent:.0f}%)"
         self.lbl_swap_disk.setText(f"{swap_txt}\n{disk_txt}")
 
-        # Potok aplikacji
+        # App pipeline
         info = app_info or {}
         cam_name = info.get("camera_name", "-")
         fps = float(info.get("fps", 0.0))
@@ -454,22 +454,22 @@ class ResourceMonitorWindow(QWidget):
         opc_txt = str(info.get("opc_status", "-"))
         captures_cnt = int(info.get("captures_count", 0))
 
-        self.lbl_app_cam.setText(f"Kamera: {cam_name} | Rozdzielczość: {res_str} | {fps:.1f} FPS")
-        sched_lbl = f"co {interval_s:.1f} s" if interval_s > 0 else "ręczny"
+        self.lbl_app_cam.setText(f"Camera: {cam_name} | Resolution: {res_str} | {fps:.1f} FPS")
+        sched_lbl = f"every {interval_s:.1f} s" if interval_s > 0 else "manual"
         self.lbl_app_scan.setText(
-            f"Skaner zxing-cpp: {decode_ms:.1f} ms | Interwał: {sched_lbl} | Skany: {total_scans}"
+            f"Scanner zxing-cpp: {decode_ms:.1f} ms | Interval: {sched_lbl} | Scans: {total_scans}"
         )
         self.lbl_app_opc.setText(f"OPC UA: {opc_txt}")
         self.lbl_app_gc.setText(
-            f"Pliki PNG (captures): {captures_cnt} szt. | Python GC: {snap.gc_counts}"
+            f"PNG files (captures): {captures_cnt} | Python GC: {snap.gc_counts}"
         )
 
-        # Wątki
+        # Threads
         native_extra = max(0, snap.os_thread_count - len(snap.threads))
         self.lbl_threads_summary.setText(
-            f"Wątki OS (cały proces): {snap.os_thread_count}  |  "
-            f"Wątki Pythona: {snap.python_thread_count}  |  "
-            f"Wątki natywne C++/Qt/OpenCV/DepthAI: {native_extra}"
+            f"OS threads (entire process): {snap.os_thread_count}  |  "
+            f"Python threads: {snap.python_thread_count}  |  "
+            f"Native C++/Qt/OpenCV/DepthAI: {native_extra}"
         )
 
         self.tbl_threads.setRowCount(len(snap.threads))
@@ -481,7 +481,7 @@ class ResourceMonitorWindow(QWidget):
             item_tid = QTableWidgetItem(tid_str)
             item_role = QTableWidgetItem(thr.role)
 
-            if thr.kind == "Główny":
+            if thr.kind == "Main":
                 item_name.setForeground(QColor("#00ddff"))
             elif thr.kind == "QThread":
                 item_name.setForeground(QColor("#00ee88"))

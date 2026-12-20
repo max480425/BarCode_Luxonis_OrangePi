@@ -181,6 +181,13 @@ def test_ui_clear_log_resource_monitor_and_widget_visibility():
             for val, btn in cc._preset_buttons.items():
                 assert btn.height() >= 22, f"Przycisk presetu {val} zgnieciony: h={btn.height()}"
 
+            assert "Barcode Verification System" in win.windowTitle()
+            assert "Save Snapshot" in win.batch_panel.btn_snapshot.text()
+            assert "Resource Monitor" in win.batch_panel.btn_system_monitor.text()
+            assert "Scan Now" in win.camera_controls.btn_scan_now.text()
+            assert cc.usb_stream_container.isHidden() is False
+            assert cc.combo_usb_stream.height() >= 20
+
             # 2. Weryfikacja natychmiastowego kasowania Live Log
             res = DetectionResult(
                 barcodes=[BarcodeItem("5701598026926", "EAN13", [], [], (0, 0, 20, 20), True)],
@@ -190,6 +197,7 @@ def test_ui_clear_log_resource_monitor_and_widget_visibility():
             win._on_detection_done(res, __import__("numpy").zeros((480, 640, 3), dtype="uint8"))
             app.processEvents()
             assert win.batch_panel.table.rowCount() == 1
+            assert win.batch_panel.table.item(0, 3).text() == "MATCH"
             assert len(win.batch_manager.history) == 1
 
             win.batch_panel.btn_clear_log.click()
@@ -219,6 +227,7 @@ def test_ui_clear_log_resource_monitor_and_widget_visibility():
             app.processEvents()
             assert win.resource_monitor_window is not None
             assert win.resource_monitor_window.isVisible() is True
+            assert "System Resources" in win.resource_monitor_window.windowTitle()
             assert win.resource_monitor_window.tbl_threads.rowCount() >= 1
             assert "MB" in win.resource_monitor_window.lbl_ram_proc.text()
 
@@ -466,20 +475,26 @@ def test_executor_reuse_preview_coalescing_and_usb_focus_persistence():
             # 3. Kontrola Auto Focus / Focus USB i zapis do config.json
             win.camera_controls.chk_usb_autofocus.setChecked(False)
             win.camera_controls.spin_usb_focus.setValue(42)
+            yuyv_idx = win.camera_controls.combo_usb_stream.findData("yuyv_5")
+            assert yuyv_idx >= 0
+            win.camera_controls.combo_usb_stream.setCurrentIndex(yuyv_idx)
             deadline = time.monotonic() + 1.5
             while time.monotonic() < deadline:
                 app.processEvents()
                 loaded = storage.load_config()
-                if loaded.get("usb_autofocus") is False and loaded.get("usb_focus") == 42:
+                if loaded.get("usb_autofocus") is False and loaded.get("usb_focus") == 42 and loaded.get("usb_stream_mode") == "yuyv_5":
                     break
                 time.sleep(0.03)
 
             loaded = storage.load_config()
             assert loaded["usb_autofocus"] is False
             assert loaded["usb_focus"] == 42
+            assert loaded["usb_stream_mode"] == "yuyv_5"
             assert worker._pending_focus_update is True
             assert worker._new_usb_autofocus is False
             assert worker._new_usb_focus == 42
+            assert worker._pending_stream_reopen is True
+            assert worker._new_usb_stream_mode == "yuyv_5"
 
             win.close()
             app.processEvents()
@@ -590,6 +605,11 @@ def test_interval_switching_anti_stutter_and_ui_optimizations():
 
             assert win.detect_timer.interval() == 1000
             assert abs(win.video_widget._scan_interval_s - 1.0) < 1e-6
+            assert win.barcode_engine.max_fallback_ms == 450.0
+            win._apply_detection_interval(0.2)
+            assert win.barcode_engine.max_fallback_ms == 180.0
+            win._apply_detection_interval(1.0)
+            assert win.barcode_engine.max_fallback_ms == 450.0
 
             deadline = time.monotonic() + 1.5
             while time.monotonic() < deadline:
@@ -666,11 +686,113 @@ def test_interval_switching_anti_stutter_and_ui_optimizations():
                 time.sleep(0.02)
             assert "CPU:" in win.batch_panel.lbl_sys_perf.text()
 
+            # 7. Lucky Imaging: spośród buforowanych klatek wybiera najostrzejszy wycinek ROI
+            blurry_1080 = full_1080.copy()
+            sharp_1080 = full_1080.copy()
+            import cv2 as _cv2
+            _cv2.rectangle(sharp_1080, (500, 400), (700, 520), (255, 255, 255), -1)
+            for sx in range(520, 680, 10):
+                _cv2.line(sharp_1080, (sx, 415), (sx, 505), (0, 0, 0), 3)
+            blurry_1080[400:520, 500:700] = _cv2.GaussianBlur(sharp_1080[400:520, 500:700], (15, 15), 4.0)
+
+            now_m = time.monotonic()
+            worker._latest_frame_mutex.lock()
+            worker._latest_full_frame = blurry_1080
+            worker._recent_frames.clear()
+            worker._recent_frames.append((now_m - 0.08, sharp_1080))
+            worker._recent_frames.append((now_m - 0.02, blurry_1080))
+            worker._latest_frame_mutex.unlock()
+            win._latest_4k_frame = blurry_1080
+
+            lucky_submitted = []
+            with patch.object(win._detect_executor, "submit", side_effect=lambda fn, *a: lucky_submitted.append(a)):
+                win._auto_save_active = False
+                win._last_scan_was_heavy = False
+                win._on_detection_tick()
+                assert len(lucky_submitted) == 1
+                chosen_roi = lucky_submitted[0][1][0]
+                expected_roi, _ = win.barcode_engine.crop_roi(sharp_1080)
+                assert win.barcode_engine.compute_raw_sharpness(chosen_roi) == win.barcode_engine.compute_raw_sharpness(expected_roi)
+                win._is_detecting = False
+
             win.close()
             app.processEvents()
             assert win._monitor_executor is None
 
     print("[OK] Test odporności na przełączanie 1/2/5 FPS, backpressure podglądu i optymalizacji GUI zaliczony!")
+
+
+def test_mainwindow_captures_overwrite_limit():
+    """Weryfikuje automatyczne nadpisywanie najstarszych zdjęć po przekroczeniu limitu w trybie zbierania zdjęć."""
+    from unittest.mock import MagicMock
+    import numpy as np
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    cam = CameraDeviceInfo("opencv", "opencv:0", "C922 Pro Stream Webcam [USB #0]", index=0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tp = Path(tmp)
+        cap_dir = tp / "captures"
+        cap_dir.mkdir(parents=True, exist_ok=True)
+
+        # Wstępnie 4 stare pliki na dysku (ponad limit 3)
+        for idx in range(1, 5):
+            f = cap_dir / f"snap_20261201_00000{idx}_000_n00{idx}_exp1000us_iso100_interval_full.png"
+            r = cap_dir / f"snap_20261201_00000{idx}_000_n00{idx}_exp1000us_iso100_interval_roi.png"
+            f.write_bytes(b"old")
+            r.write_bytes(b"oldroi")
+
+        storage = StorageManager(output_dir=cap_dir, config_path=tp / "data" / "config.json", max_captures=3)
+        storage.save_config({
+            "opc_ua_enabled": False,
+            "detection_interval_s": 0.0,
+            "auto_save_on_detection": False,
+            "auto_save_mode": "interval",
+        })
+
+        with patch("src.gui.main_window.enumerate_cameras", return_value=[cam]), \
+             patch.object(CameraWorker, "start", return_value=None), \
+             patch.object(CameraWorker, "stop", return_value=None):
+            win = MainWindow(storage_manager=storage)
+            mock_opc = MagicMock()
+            win.opc_server = mock_opc
+            assert "4/3" in win.batch_panel.lbl_capture_status.text()
+
+            frame = np.zeros((240, 320, 3), dtype=np.uint8)
+            win._latest_4k_frame = frame
+
+            # Włączenie trybu Captures (detection_only) powinno przyciąć stary nadmiar do 3
+            win.batch_panel.set_autosave_state(True, "detection_only", emit_signals=True)
+            deadline = time.monotonic() + 2.0
+            while storage.get_total_files_in_dir() > 3 and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+            assert storage.get_total_files_in_dir() == 3
+            assert "3/3" in win.batch_panel.lbl_capture_status.text()
+
+            # Kolejne 4 zapisy w trybie interval utrzymują dokładnie 3 zdjęcia i nadpisują najstarsze
+            win.batch_panel.set_autosave_state(True, "interval", emit_signals=True)
+            for _ in range(4):
+                prev_sess = storage.session_saved_count
+                res = DetectionResult(barcodes=[], candidates=[], duration_ms=10.0, roi_crop=frame[20:100, 20:120].copy())
+                win._on_detection_done(res, frame)
+                d2 = time.monotonic() + 2.0
+                while (storage.session_saved_count == prev_sess or win._is_saving_auto) and time.monotonic() < d2:
+                    app.processEvents()
+                    time.sleep(0.02)
+                app.processEvents()
+
+            assert storage.session_saved_count == 4
+            assert storage.get_total_files_in_dir() == 3
+            assert "3/3" in win.batch_panel.lbl_capture_status.text()
+            assert mock_opc.update_captures_state.call_args.kwargs["total_files"] == 3
+
+            win.opc_server = None
+            win.close()
+            app.processEvents()
+
+    print("[OK] MainWindow automatycznie nadpisuje najstarsze zdjęcia po przekroczeniu limitu Captures.")
 
 
 if __name__ == "__main__":
@@ -683,4 +805,5 @@ if __name__ == "__main__":
     test_executor_reuse_preview_coalescing_and_usb_focus_persistence()
     test_mainwindow_opc_exposure_captures_and_sysmon_sync()
     test_interval_switching_anti_stutter_and_ui_optimizations()
+    test_mainwindow_captures_overwrite_limit()
     print("\n=== WSZYSTKIE NOWE TESTY UI I MONITORA ZASOBÓW ZAKOŃCZONE SUKCESEM! ===")

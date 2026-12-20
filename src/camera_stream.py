@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 import logging
 import math
 import os
@@ -9,13 +10,49 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Deque, List, Optional, Tuple
 import cv2
 import depthai as dai
 import numpy as np
 from PySide6.QtCore import QMutex, QObject, QThread, Signal
 
 logger = logging.getLogger("camera_stream")
+
+USB_STREAM_MODES = {
+    "mjpg_15": ("MJPG", 1920, 1080, 15),
+    "mjpg_30": ("MJPG", 1920, 1080, 30),
+    "yuyv_5": ("YUYV", 1920, 1080, 5),
+}
+
+
+def normalize_usb_stream_mode(mode: str) -> str:
+    """Normalizes USB stream mode identifier with safe fallback to mjpg_15."""
+    val = str(mode or "").strip().lower()
+    return val if val in USB_STREAM_MODES else "mjpg_15"
+
+
+def _set_linux_v4l2_control(device_path: str, ctrl_id: int, value: int) -> bool:
+    """Sets a V4L2 control via VIDIOC_S_CTRL ioctl without spawning subprocesses."""
+    if not sys.platform.startswith("linux") or not device_path or not device_path.startswith("/dev/"):
+        return False
+    import fcntl
+
+    VIDIOC_S_CTRL = 0xC008561C
+    fd = None
+    try:
+        fd = os.open(device_path, os.O_RDWR | os.O_NONBLOCK)
+        buf = bytearray(struct.pack("Ii", int(ctrl_id), int(value)))
+        fcntl.ioctl(fd, VIDIOC_S_CTRL, buf)
+        return True
+    except OSError as e:
+        logger.debug("V4L2 control 0x%x=%d unavailable on %s: %s", ctrl_id, value, device_path, e)
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 @dataclass
@@ -69,7 +106,7 @@ def _enumerate_linux_v4l2_cameras() -> List[CameraDeviceInfo]:
                 continue
 
             driver = driver_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
-            card = card_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip() or f"Kamera USB #{idx}"
+            card = card_b.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip() or f"USB Camera #{idx}"
 
             info = CameraDeviceInfo(
                 device_type="opencv",
@@ -118,7 +155,7 @@ def enumerate_cameras() -> List[CameraDeviceInfo]:
                     is_available=True
                 ))
         else:
-            # Dodajemy opcję Luxonis Auto-Connect nawet jeśli urządzenie nie jest teraz podłączone
+            # Add Luxonis Auto-Connect fallback even if no OAK device is currently attached
             devices.append(CameraDeviceInfo(
                 device_type="luxonis",
                 device_id="luxonis:auto",
@@ -126,7 +163,7 @@ def enumerate_cameras() -> List[CameraDeviceInfo]:
                 is_available=False
             ))
     except Exception as e:
-        logger.warning("Błąd wykrywania urządzeń Luxonis DepthAI: %s", e)
+        logger.warning("Luxonis DepthAI device discovery error: %s", e)
         devices.append(CameraDeviceInfo(
             device_type="luxonis",
             device_id="luxonis:auto",
@@ -134,7 +171,7 @@ def enumerate_cameras() -> List[CameraDeviceInfo]:
             is_available=False
         ))
 
-    # 2. Wykrywanie kamer USB UVC
+    # 2. Detect USB UVC cameras
     if sys.platform.startswith("linux"):
         v4l2_cams = _enumerate_linux_v4l2_cameras()
         if v4l2_cams:
@@ -145,7 +182,7 @@ def enumerate_cameras() -> List[CameraDeviceInfo]:
         from PySide6.QtMultimedia import QMediaDevices
         qt_devices = QMediaDevices.videoInputs()
         for idx, dev in enumerate(qt_devices):
-            desc = dev.description().strip() or f"Kamera USB #{idx}"
+            desc = dev.description().strip() or f"USB Camera #{idx}"
             dev_idx = idx
             dev_path = ""
             if sys.platform.startswith("linux"):
@@ -163,7 +200,7 @@ def enumerate_cameras() -> List[CameraDeviceInfo]:
                 device_path=dev_path
             ))
     except Exception as e:
-        logger.warning("Błąd wykrywania kamer przez QMediaDevices (%s), sprawdzanie indeksów OpenCV...", e)
+        logger.warning("QMediaDevices discovery error (%s), probing OpenCV indices...", e)
         backend = cv2.CAP_DSHOW if sys.platform == "win32" else (cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY)
         for idx in range(4):
             cap = cv2.VideoCapture(idx, backend)
@@ -171,7 +208,7 @@ def enumerate_cameras() -> List[CameraDeviceInfo]:
                 devices.append(CameraDeviceInfo(
                     device_type="opencv",
                     device_id=f"opencv:{idx}",
-                    name=f"Kamera USB #{idx}",
+                    name=f"USB Camera #{idx}",
                     index=idx,
                     is_available=True,
                     device_path=f"/dev/video{idx}" if sys.platform.startswith("linux") else ""
@@ -204,6 +241,7 @@ class CameraWorker(QThread):
         auto_exposure: bool = True,
         usb_autofocus: bool = True,
         usb_focus: int = 0,
+        usb_stream_mode: str = "mjpg_15",
         parent: Optional[QObject] = None
     ) -> None:
         super().__init__(parent)
@@ -215,7 +253,7 @@ class CameraWorker(QThread):
         else:
             self.camera_type = camera_type
             self.device_index = device_index
-            self.device_name = device_name or ("Luxonis OAK" if camera_type == "luxonis" else f"Kamera USB #{device_index}")
+            self.device_name = device_name or ("Luxonis OAK" if camera_type == "luxonis" else f"USB Camera #{device_index}")
             self.device_info = CameraDeviceInfo(
                 device_type=camera_type,
                 device_id=f"{camera_type}:{device_index}",
@@ -228,11 +266,12 @@ class CameraWorker(QThread):
         self.auto_exposure = auto_exposure
         self.usb_autofocus = bool(usb_autofocus)
         self.usb_focus = max(0, min(255, int(usb_focus)))
+        self.usb_stream_mode = normalize_usb_stream_mode(usb_stream_mode)
 
         self._running = False
         self._mutex = QMutex()
 
-        # Flagi zmian parametrów z GUI
+        # Pending parameter updates from GUI
         self._pending_exposure_update = False
         self._new_exposure_us = exposure_us
         self._new_iso = iso
@@ -240,28 +279,31 @@ class CameraWorker(QThread):
         self._pending_focus_update = False
         self._new_usb_autofocus = self.usb_autofocus
         self._new_usb_focus = self.usb_focus
+        self._pending_stream_reopen = False
+        self._new_usb_stream_mode = self.usb_stream_mode
 
-        # Zrzucanie nadmiarowych klatek podglądu (zapobiega zapychaniu kolejki zdarzeń Qt przy dużym FPS)
+        # Preview coalescing (prevents Qt event queue buildup on high FPS)
         self._preview_mutex = QMutex()
         self._coalesce_preview = False
         self._preview_in_flight = False
         self._preview_in_flight_count = 0
         self._preview_emitted_at = 0.0
-        self._preview_min_interval_s = 1.0 / 15.0  # Płynny podgląd GUI max ~15 FPS; detektor zawsze ma pełne FPS kamery
+        self._preview_min_interval_s = 1.0 / 15.0  # Smooth GUI preview max ~15 FPS; detector keeps full camera FPS
 
-        # Ostatnia klatka w pamięci
+        # Latest frame and ring buffer of recent frames for sharpest-frame selection
         self._latest_full_frame: Optional[np.ndarray] = None
+        self._recent_frames: Deque[Tuple[float, np.ndarray]] = deque(maxlen=4)
         self._latest_frame_mutex = QMutex()
 
-        # Uchwyt kamery OpenCV do natychmiastowego zwalniania przy stop()
+        # OpenCV handle for clean release on stop()
         self._cap: Optional[cv2.VideoCapture] = None
 
-        # Zasoby Luxonis
+        # Luxonis resources
         self._pipeline: Optional[dai.Pipeline] = None
         self._device: Optional[dai.Device] = None
 
     def get_latest_frame(self) -> Optional[np.ndarray]:
-        """Bezpieczne pobranie kopii ostatniej pełnej klatki."""
+        """Thread-safe copy of the most recent full frame."""
         self._latest_frame_mutex.lock()
         try:
             if self._latest_full_frame is not None:
@@ -270,11 +312,30 @@ class CameraWorker(QThread):
         finally:
             self._latest_frame_mutex.unlock()
 
+    def get_recent_frames(self, max_age_s: float = 0.25, max_count: int = 4) -> List[np.ndarray]:
+        """
+        Returns references to recent frames within `max_age_s` (oldest -> newest)
+        for sharpest-frame selection without copying full frames prematurely.
+        Falls back to the latest frame if all buffered frames are older than `max_age_s`.
+        """
+        now_mono = time.monotonic()
+        self._latest_frame_mutex.lock()
+        try:
+            fresh = [frm for ts, frm in self._recent_frames if (now_mono - ts) <= max_age_s]
+            if not fresh and self._latest_full_frame is not None:
+                fresh = [self._latest_full_frame]
+            if max_count > 0 and len(fresh) > max_count:
+                fresh = fresh[-max_count:]
+            return fresh
+        finally:
+            self._latest_frame_mutex.unlock()
+
     def _clear_latest_frame(self) -> None:
-        """Czyści bufor ostatniej klatki po utracie połączenia z kamerą."""
+        """Clears cached frames after camera disconnect."""
         self._latest_frame_mutex.lock()
         try:
             self._latest_full_frame = None
+            self._recent_frames.clear()
         finally:
             self._latest_frame_mutex.unlock()
 
@@ -347,11 +408,19 @@ class CameraWorker(QThread):
         self._mutex.unlock()
 
     def update_usb_focus(self, autofocus: bool, focus_val: int) -> None:
-        """Asynchroniczne zlecenie ustawienia autofokusa lub ręcznej ostrości kamery USB."""
+        """Asynchronously requests USB autofocus or manual focus update."""
         self._mutex.lock()
         self._new_usb_autofocus = bool(autofocus)
         self._new_usb_focus = max(0, min(255, int(focus_val)))
         self._pending_focus_update = True
+        self._mutex.unlock()
+
+    def update_usb_stream_mode(self, stream_mode: str) -> None:
+        """Asynchronously switches USB stream format/FPS and reopens VideoCapture."""
+        norm = normalize_usb_stream_mode(stream_mode)
+        self._mutex.lock()
+        self._new_usb_stream_mode = norm
+        self._pending_stream_reopen = True
         self._mutex.unlock()
 
     def stop(self) -> None:
@@ -369,13 +438,52 @@ class CameraWorker(QThread):
     # =========================================================================
     # POTOK: KAMERA USB UVC (np. Logitech C922 / C270, DirectShow / V4L2)
     # =========================================================================
+    def _apply_opencv_stream_settings(self, cap: cv2.VideoCapture, device_path: str = "") -> None:
+        """Configures FOURCC, resolution, FPS, low-latency buffer, and UVC motion-friendly controls."""
+        fourcc_str, req_w, req_h, req_fps = USB_STREAM_MODES[normalize_usb_stream_mode(self.usb_stream_mode)]
+        is_linux = sys.platform.startswith("linux")
+
+        try:
+            if is_linux:
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc_str))
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            elif fourcc_str == "MJPG":
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            else:
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUY2"))
+        except Exception:
+            pass
+
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, req_w)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, req_h)
+        try:
+            cap.set(cv2.CAP_PROP_FPS, float(req_fps))
+        except Exception:
+            pass
+
+        # Disable backlight compensation and V4L2 dynamic framerate (prevents C922 from dropping FPS and adding motion blur)
+        try:
+            cap.set(cv2.CAP_PROP_BACKLIGHT, 0)
+        except Exception:
+            pass
+
+        if is_linux and device_path:
+            # V4L2_CID_EXPOSURE_AUTO_PRIORITY = 0x009a0903, V4L2_CID_BACKLIGHT_COMPENSATION = 0x0098091c
+            _set_linux_v4l2_control(device_path, 0x009A0903, 0)
+            _set_linux_v4l2_control(device_path, 0x0098091C, 0)
+
+        logger.info(
+            "USB stream configured [%s]: mode=%s (%s %dx%d @ %d FPS)",
+            self.device_name, self.usb_stream_mode, fourcc_str, req_w, req_h, req_fps
+        )
+
     def _apply_opencv_exposure(self, cap: cv2.VideoCapture) -> None:
-        """Sterowanie parametrami ekspozycji i wzmocnienia (gain) kamery USB (DirectShow / V4L2)."""
+        """Controls USB camera exposure and gain (DirectShow / V4L2)."""
         try:
             if sys.platform.startswith("linux"):
                 if self.auto_exposure:
                     cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 3)
-                    logger.info("Kamera USB V4L2 [%s]: Auto Exposure WŁĄCZONE", self.device_name)
+                    logger.info("USB V4L2 [%s]: Auto Exposure ENABLED", self.device_name)
                 else:
                     cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
                     v4l2_exp = max(1, round(self.exposure_us / 100.0))
@@ -383,13 +491,13 @@ class CameraWorker(QThread):
                     gain_val = max(0, min(255, int(round((self.iso - 100) / 1500.0 * 255.0))))
                     cap.set(cv2.CAP_PROP_GAIN, float(gain_val))
                     logger.info(
-                        "Kamera USB V4L2 [%s]: Manual Exp=%d µs -> CAP_PROP_EXPOSURE=%d, Gain=%d",
+                        "USB V4L2 [%s]: Manual Exp=%d us -> CAP_PROP_EXPOSURE=%d, Gain=%d",
                         self.device_name, self.exposure_us, v4l2_exp, gain_val
                     )
             else:
                 if self.auto_exposure:
                     cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 3)
-                    logger.info("Kamera USB [%s]: Auto Exposure WŁĄCZONE", self.device_name)
+                    logger.info("USB [%s]: Auto Exposure ENABLED", self.device_name)
                 else:
                     cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
                     sec = max(1e-6, self.exposure_us / 1_000_000.0)
@@ -398,47 +506,44 @@ class CameraWorker(QThread):
                     gain_val = max(0, min(255, int(round((self.iso - 100) / 1500.0 * 255.0))))
                     cap.set(cv2.CAP_PROP_GAIN, float(gain_val))
                     logger.info(
-                        "Kamera USB [%s]: Manual Exp=%d µs -> CAP_PROP_EXPOSURE=%.1f, Gain=%d",
+                        "USB [%s]: Manual Exp=%d us -> CAP_PROP_EXPOSURE=%.1f, Gain=%d",
                         self.device_name, self.exposure_us, exp_val, gain_val
                     )
         except Exception as e:
-            logger.debug("Sterowanie ekspozycją USB niedostępne w sterowniku: %s", e)
+            logger.debug("USB exposure control unsupported by driver: %s", e)
 
     def _apply_opencv_focus(self, cap: cv2.VideoCapture) -> None:
-        """Sterowanie autofokusem lub ręczną ostrością obiektywu kamery USB (np. Logitech C922)."""
+        """Controls USB camera autofocus or manual lens focus (e.g., Logitech C922)."""
         try:
             if self.usb_autofocus:
                 cap.set(cv2.CAP_PROP_AUTOFOCUS, 1)
-                logger.info("Kamera USB [%s]: Auto Focus WŁĄCZONY", self.device_name)
+                logger.info("USB [%s]: Auto Focus ENABLED", self.device_name)
             else:
                 cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
                 cap.set(cv2.CAP_PROP_FOCUS, float(self.usb_focus))
-                logger.info("Kamera USB [%s]: Manual Focus=%d (Autofocus WYŁĄCZONY)", self.device_name, self.usb_focus)
+                logger.info("USB [%s]: Manual Focus=%d (Autofocus DISABLED)", self.device_name, self.usb_focus)
         except Exception as e:
-            logger.debug("Sterowanie ostrością USB niedostępne w sterowniku: %s", e)
+            logger.debug("USB focus control unsupported by driver: %s", e)
 
     def _resolve_opencv_target(self) -> Optional[Tuple[object, int, str]]:
         """
-        Wyznacza aktualny cel otwarcia dla kamery USB (OpenCV).
-        W Linuksie po odpięciu i ponownym wpięciu kamera może otrzymać inny numer /dev/videoN —
-        wtedy odszukujemy ją ponownie po nazwie karty V4L2.
+        Resolves the current USB camera target on Linux (tracks hot-plug /dev/videoN renumbering by V4L2 card name).
         """
         if not sys.platform.startswith("linux"):
             return (self.device_index, self.device_index, self.device_name)
 
         base_name = self.device_name.split("[")[0].strip().lower()
+        is_generic = not base_name or base_name.startswith("usb camera") or base_name.startswith("kamera usb")
         v4l2_cams = _enumerate_linux_v4l2_cameras()
 
-        # 1. Dokładna ścieżka /dev/videoX o ile zgadza się nazwa urządzenia (lub brak nazwy)
         wanted_path = self.device_info.device_path or f"/dev/video{self.device_index}"
         for cam in v4l2_cams:
             if cam.device_path == wanted_path:
                 cam_base = cam.name.split("[")[0].strip().lower()
-                if not base_name or base_name.startswith("kamera usb") or base_name == cam_base:
+                if is_generic or base_name == cam_base:
                     return (cam.device_path, cam.index, cam.name)
 
-        # 2. Kamera wróciła pod nowym numerem /dev/videoY po hot-plugu USB
-        if base_name and not base_name.startswith("kamera usb"):
+        if not is_generic:
             for cam in v4l2_cams:
                 cam_base = cam.name.split("[")[0].strip().lower()
                 if base_name == cam_base or base_name in cam_base:
@@ -449,7 +554,7 @@ class CameraWorker(QThread):
                     self.device_index = cam.index
                     self.device_name = cam.name
                     logger.info(
-                        "Wykryto ponowne podłączenie kamery USB pod nowym węzłem: %s (%s)",
+                        "USB camera re-enumerated on new node: %s (%s)",
                         cam.name, cam.device_path
                     )
                     return (cam.device_path, cam.index, cam.name)
@@ -461,7 +566,7 @@ class CameraWorker(QThread):
 
     def _run_opencv(self) -> None:
         is_linux = sys.platform.startswith("linux")
-        logger.info("Uruchamianie pętli akwizycji OpenCV (z auto-reconnect) dla: %s...", self.device_name)
+        logger.info("Starting OpenCV capture loop (auto-reconnect) for: %s...", self.device_name)
 
         while self._running:
             resolved = self._resolve_opencv_target()
@@ -472,23 +577,24 @@ class CameraWorker(QThread):
                     False,
                     self.device_name,
                     f"USB #{self.device_index}",
-                    "Odłączono — oczekiwanie na ponowne podłączenie"
+                    "Disconnected — waiting for reconnection"
                 )
                 self._sleep_interruptible(1.5)
                 continue
 
             target, active_idx, active_name = resolved
-            logger.info("Próba otwarcia kamery USB: %s (target=%s)...", active_name, target)
+            target_path = str(target) if isinstance(target, str) else ""
+            logger.info("Opening USB camera: %s (target=%s)...", active_name, target)
 
             if is_linux:
                 self._cap = cv2.VideoCapture(target, cv2.CAP_V4L2)
                 if not self._cap.isOpened():
-                    logger.warning("Nie udało się otworzyć z backendem CAP_V4L2, próba backendu domyślnego...")
+                    logger.warning("Failed to open with CAP_V4L2 backend, trying default backend...")
                     self._cap = cv2.VideoCapture(target)
             elif sys.platform == "win32":
                 self._cap = cv2.VideoCapture(active_idx, cv2.CAP_DSHOW)
                 if not self._cap.isOpened():
-                    logger.warning("Nie udało się otworzyć z backendem CAP_DSHOW, próba backendu domyślnego...")
+                    logger.warning("Failed to open with CAP_DSHOW backend, trying default backend...")
                     self._cap = cv2.VideoCapture(active_idx)
             else:
                 self._cap = cv2.VideoCapture(active_idx)
@@ -502,31 +608,17 @@ class CameraWorker(QThread):
                 self._cap = None
                 self._clear_latest_frame()
                 self.fps_updated.emit(0.0)
-                logger.warning("Nie można otworzyć kamery USB: %s (%s) — ponowna próba za 1.5 s.", active_name, target)
-                self.status_changed.emit(False, active_name, f"USB #{active_idx}", "Oczekiwanie na kamerę...")
+                logger.warning("Cannot open USB camera: %s (%s) — retrying in 1.5 s.", active_name, target)
+                self.status_changed.emit(False, active_name, f"USB #{active_idx}", "Waiting for camera...")
                 self._sleep_interruptible(1.5)
                 continue
 
-            # Na Linuksie (V4L2) wymuszamy MJPG przed ustawieniem 1080p, inaczej kamery USB 2.0 (np. C922) spadają do 5 FPS w YUYV.
-            if is_linux:
-                try:
-                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                except Exception:
-                    pass
-
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
-            if is_linux:
-                try:
-                    cap.set(cv2.CAP_PROP_FPS, 30)
-                except Exception:
-                    pass
+            self._apply_opencv_stream_settings(cap, target_path)
 
             actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-            # Ustawienie początkowej ekspozycji i ostrości
+            # Apply initial exposure & focus
             self._apply_opencv_exposure(cap)
             self._apply_opencv_focus(cap)
 
@@ -537,13 +629,17 @@ class CameraWorker(QThread):
             consecutive_failures = 0
             fail_started_at: Optional[float] = None
             disconnected_reason = ""
+            reopen_requested = False
 
             try:
                 while self._running and cap.isOpened():
-                    # Obsługa żądania zmiany ekspozycji / ostrości z GUI
                     self._mutex.lock()
                     apply_exp = False
                     apply_focus = False
+                    if self._pending_stream_reopen:
+                        self.usb_stream_mode = self._new_usb_stream_mode
+                        self._pending_stream_reopen = False
+                        reopen_requested = True
                     if self._pending_exposure_update:
                         self.exposure_us = self._new_exposure_us
                         self.iso = self._new_iso
@@ -556,6 +652,9 @@ class CameraWorker(QThread):
                         self._pending_focus_update = False
                         apply_focus = True
                     self._mutex.unlock()
+                    if reopen_requested:
+                        disconnected_reason = "Switching stream format/FPS..."
+                        break
                     if apply_exp:
                         self._apply_opencv_exposure(cap)
                     if apply_focus:
@@ -586,9 +685,9 @@ class CameraWorker(QThread):
                             consecutive_failures >= 30 or (consecutive_failures >= 5 and fail_elapsed >= 2.5)
                         )
                         if node_missing or lost_after_stream or failed_at_start:
-                            disconnected_reason = "Utracono sygnał / kamera odłączona"
+                            disconnected_reason = "Signal lost / camera disconnected"
                             logger.warning(
-                                "Utracono połączenie z kamerą USB %s (%s): failures=%d, elapsed=%.2fs, node_missing=%s",
+                                "Lost connection to USB camera %s (%s): failures=%d, elapsed=%.2fs, node_missing=%s",
                                 active_name, target, consecutive_failures, fail_elapsed, node_missing
                             )
                             break
@@ -601,21 +700,21 @@ class CameraWorker(QThread):
 
                     if not first_frame_seen:
                         first_frame_seen = True
-                        logger.info("Kamera USB %s połączona. Rozdzielczość robocza: %dx%d", active_name, actual_w, actual_h)
+                        logger.info("USB camera %s connected. Active resolution: %dx%d", active_name, actual_w, actual_h)
                         self.status_changed.emit(True, active_name, f"USB #{active_idx}", f"{actual_w}×{actual_h}")
                         if is_linux and not self.auto_exposure:
                             self._apply_opencv_exposure(cap)
                         if not self.usb_autofocus:
                             self._apply_opencv_focus(cap)
 
-                    # Zapis do wewnętrznego bufora (zawsze najświeższa klatka dla detektora kodów)
+                    # Store frame in latest & ring buffer for sharpest-frame selection
                     self._latest_frame_mutex.lock()
                     self._latest_full_frame = full_frame
+                    self._recent_frames.append((time.monotonic(), full_frame))
                     self._latest_frame_mutex.unlock()
 
                     last_preview_mono = self._emit_preview_if_ready(full_frame, last_preview_mono)
 
-                    # Pomiar FPS
                     fps_counter += 1
                     elapsed = time.monotonic() - fps_start
                     if elapsed >= 1.0:
@@ -625,8 +724,8 @@ class CameraWorker(QThread):
                         fps_start = time.monotonic()
 
             except Exception as e:
-                disconnected_reason = f"Błąd strumienia: {str(e)}"
-                logger.error("Błąd strumienia kamery USB %s: %s", active_name, e)
+                disconnected_reason = f"Stream error: {str(e)}"
+                logger.error("USB camera stream error %s: %s", active_name, e)
                 self.error_occurred.emit(disconnected_reason)
             finally:
                 if self._cap is not None:
@@ -637,14 +736,15 @@ class CameraWorker(QThread):
                     self._cap = None
                 self._clear_latest_frame()
                 self.fps_updated.emit(0.0)
-                status_msg = "Odłączono" if not self._running else (disconnected_reason or "Ponowne łączenie...")
-                logger.info("Kamera USB %s została zwolniona (%s).", active_name, status_msg)
-                self.status_changed.emit(False, active_name, f"USB #{active_idx}", status_msg)
+                status_msg = "Disconnected" if not self._running else (disconnected_reason or "Reconnecting...")
+                logger.info("USB camera %s released (%s).", active_name, status_msg)
+                if not reopen_requested:
+                    self.status_changed.emit(False, active_name, f"USB #{active_idx}", status_msg)
 
-            if self._running:
+            if self._running and not reopen_requested:
                 self._sleep_interruptible(1.2)
 
-        logger.info("Wątek akwizycji OpenCV dla %s został zatrzymany.", self.device_name)
+        logger.info("OpenCV capture thread for %s stopped.", self.device_name)
 
     # =========================================================================
     # POTOK: LUXONIS OAK (DepthAI v3)
@@ -675,7 +775,7 @@ class CameraWorker(QThread):
         while self._running:
             devices = dai.Device.getAllAvailableDevices()
             if not devices:
-                self.status_changed.emit(False, "Brak kamery Luxonis", "-", "-")
+                self.status_changed.emit(False, "No Luxonis camera", "-", "-")
                 for _ in range(10):
                     if not self._running:
                         break
@@ -690,7 +790,7 @@ class CameraWorker(QThread):
                         target_info = d
                         break
                 if target_info is None:
-                    self.status_changed.emit(False, f"Oczekiwanie na OAK ({wanted_mxid[:8]})", wanted_mxid, "-")
+                    self.status_changed.emit(False, f"Waiting for OAK ({wanted_mxid[:8]})", wanted_mxid, "-")
                     for _ in range(10):
                         if not self._running:
                             break
@@ -699,7 +799,7 @@ class CameraWorker(QThread):
             else:
                 target_info = devices[0]
 
-            logger.info("Próba połączenia z urządzeniem Luxonis: %s (MxID: %s)", target_info.name, target_info.deviceId)
+            logger.info("Connecting to Luxonis device: %s (MxID: %s)", target_info.name, target_info.deviceId)
 
             try:
                 device = dai.Device(target_info)
@@ -768,6 +868,7 @@ class CameraWorker(QThread):
 
                     self._latest_frame_mutex.lock()
                     self._latest_full_frame = full_frame
+                    self._recent_frames.append((time.monotonic(), full_frame))
                     self._latest_frame_mutex.unlock()
 
                     last_preview_mono = self._emit_preview_if_ready(full_frame, last_preview_mono)
@@ -781,10 +882,10 @@ class CameraWorker(QThread):
                         fps_start = time.monotonic()
 
             except Exception as e:
-                err_msg = f"Błąd połączenia z kamerą Luxonis: {str(e)}"
+                err_msg = f"Luxonis connection error: {str(e)}"
                 logger.error(err_msg)
                 self.error_occurred.emit(err_msg)
-                self.status_changed.emit(False, "Błąd Luxonis", "-", "-")
+                self.status_changed.emit(False, "Luxonis Error", "-", "-")
                 time.sleep(2.0)
 
             finally:
@@ -804,6 +905,6 @@ class CameraWorker(QThread):
                     self._device = None
                 self._clear_latest_frame()
                 self.fps_updated.emit(0.0)
-                self.status_changed.emit(False, self.device_name, "-", "Odłączono")
+                self.status_changed.emit(False, self.device_name, "-", "Disconnected")
 
         logger.info("Wątek akwizycji Luxonis został zatrzymany.")

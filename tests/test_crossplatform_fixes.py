@@ -102,20 +102,47 @@ def test_mainwindow_snapshot_and_scan_finished_fixes():
             assert len(full_files) == 1 and len(roi_files) == 1
             assert "exp1200us_iso400_manual" in full_files[0].name
             assert window.video_widget._saved_count_session == 1
-            assert "RĘCZNY" in window.video_widget._last_saved_toast_text
+            assert "MANUAL" in window.video_widget._last_saved_toast_text
 
-            # 3. Test dynamicznego portu i hosta OPC UA w BatchPanel
+            # 3. Dynamic host and port in BatchPanel OPC UA status
             window.batch_panel.update_opc_status(True, "opc.tcp://0.0.0.0:4855/barcode/server")
             assert "4855" in window.batch_panel.lbl_opc_status.text()
             window.batch_panel.update_opc_status(True, "opc.tcp://192.168.4.25:4840/barcode/server")
             assert "192.168.4.25:4840" in window.batch_panel.lbl_opc_status.text()
-            window.batch_panel.update_opc_status(False, "Oczekiwanie na 192.168.4.25:4840...")
+            window.batch_panel.update_opc_status(False, "Waiting for 192.168.4.25:4840...")
             assert "192.168.4.25:4840" in window.batch_panel.lbl_opc_status.text()
 
             window.close()
             app.processEvents()
 
     print("[OK] MainWindow poprawnie wykonuje asynchroniczny snapshot i notify_scan_finished.")
+
+
+def test_usb_stream_mode_and_uvc_controls():
+    from unittest.mock import patch as _patch
+    cam = CameraDeviceInfo("opencv", "opencv:2", "C922 Pro Stream Webcam [USB #2]", index=2, device_path="/dev/video2")
+    worker = CameraWorker(device_info=cam, usb_stream_mode="mjpg_15")
+    assert worker.usb_stream_mode == "mjpg_15"
+
+    fake_cap = MagicMock()
+    v4l2_calls = []
+    with _patch("src.camera_stream.sys.platform", "linux"), \
+         _patch("src.camera_stream._set_linux_v4l2_control", side_effect=lambda p, cid, v: v4l2_calls.append((p, cid, v)) or True):
+        worker._apply_opencv_stream_settings(fake_cap, "/dev/video2")
+
+    prop_calls = [c.args for c in fake_cap.set.call_args_list]
+    import cv2
+    assert (cv2.CAP_PROP_FPS, 15.0) in prop_calls
+    assert (cv2.CAP_PROP_FRAME_WIDTH, 1920) in prop_calls
+    assert (cv2.CAP_PROP_FRAME_HEIGHT, 1080) in prop_calls
+    assert (cv2.CAP_PROP_BACKLIGHT, 0) in prop_calls
+    assert ("/dev/video2", 0x009A0903, 0) in v4l2_calls, "Should disable exposure_auto_priority"
+    assert ("/dev/video2", 0x0098091C, 0) in v4l2_calls, "Should disable backlight_compensation"
+
+    worker.update_usb_stream_mode("yuyv_5")
+    assert worker._pending_stream_reopen is True
+    assert worker._new_usb_stream_mode == "yuyv_5"
+    print("[OK] USB stream mode (15 FPS MJPG / 5 FPS YUYV) and V4L2 anti-blur controls work.")
 
 
 def test_camera_resolution_migration_from_windows_config():
@@ -309,4 +336,5 @@ if __name__ == "__main__":
     test_opc_ua_host_configuration_and_env_override()
     test_novnc_host_isolation_selection()
     test_host_timezone_override()
+    test_usb_stream_mode_and_uvc_controls()
     print("\n=== WSZYSTKIE TESTY NAPRAW I PRZENOŚNOŚCI ZAKOŃCZONE SUKCESEM! ===")

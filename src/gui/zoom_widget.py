@@ -33,11 +33,11 @@ class ZoomWidget(QWidget):
         self._brightness: float = 0.0
         self._sharpness: float = 0.0
         self._last_metrics_ts: float = 0.0
-        self._target_label: str = "Środek ROI"
+        self._target_label: str = "ROI Center"
         self._font_placeholder = QFont("Segoe UI", 9)
         self._font_badge = QFont("Segoe UI", 8, QFont.Weight.Bold)
 
-    def update_zoom_frame(self, crop_bgr: Optional[np.ndarray], target_label: str = "Środek ROI") -> None:
+    def update_zoom_frame(self, crop_bgr: Optional[np.ndarray], target_label: str = "ROI Center") -> None:
         """Aktualizacja wycinka 1:1 oraz okresowe obliczenie wskaźnika ostrości i jasności."""
         self._target_label = target_label
         if crop_bgr is None or crop_bgr.size == 0:
@@ -82,11 +82,11 @@ class ZoomWidget(QWidget):
         else:
             painter.setPen(QColor(100, 100, 100))
             painter.setFont(self._font_placeholder)
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Brak wycinka 1:1 ROI")
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No 1:1 ROI crop")
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # 2. Nagłówek na górze
+        # 2. Top header badge
         header_rect = QRect(6, 6, self.width() - 12, 22)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(10, 12, 16, 215))
@@ -97,10 +97,10 @@ class ZoomWidget(QWidget):
         painter.drawText(
             header_rect,
             Qt.AlignmentFlag.AlignCenter,
-            f"ZOOM 1:1 ({self._target_label}) — PPM na wideo zmienia cel"
+            f"ZOOM 1:1 ({self._target_label}) — RMB on video sets target"
         )
 
-        # 3. Dolny pasek oceny ostrości i jasności
+        # 3. Bottom sharpness & brightness bar
         if self._image is not None:
             footer_rect = QRect(6, self.height() - 26, self.width() - 12, 20)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -108,13 +108,13 @@ class ZoomWidget(QWidget):
             painter.drawRoundedRect(footer_rect, 4, 4)
 
             if self._brightness < 45:
-                q_txt = f"Jasność: {self._brightness:.0f}/255 (ZA CIEMNO!) | Ostrość: {self._sharpness:.0f}"
+                q_txt = f"Brightness: {self._brightness:.0f}/255 (TOO DARK!) | Sharpness: {self._sharpness:.0f}"
                 q_col = QColor(255, 180, 50)
             elif self._sharpness < 45:
-                q_txt = f"Jasność: {self._brightness:.0f}/255 | Ostrość: {self._sharpness:.0f} (ROZMYTE <50cm)"
+                q_txt = f"Brightness: {self._brightness:.0f}/255 | Sharpness: {self._sharpness:.0f} (BLURRY)"
                 q_col = QColor(255, 190, 60)
             else:
-                q_txt = f"Jasność: {self._brightness:.0f}/255 (OK) | Ostrość: {self._sharpness:.0f} (DOBRA)"
+                q_txt = f"Brightness: {self._brightness:.0f}/255 (OK) | Sharpness: {self._sharpness:.0f} (GOOD)"
                 q_col = QColor(0, 240, 120)
 
             painter.setPen(q_col)

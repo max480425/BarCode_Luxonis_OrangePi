@@ -27,7 +27,7 @@ from src.gui.system_monitor_dialog import ResourceMonitorWindow
 from src.gui.video_widget import VideoWidget
 from src.gui.zoom_widget import ZoomWidget
 from src.opc_server import OpcUaServerThread
-from src.storage_manager import StorageManager
+from src.storage_manager import DEFAULT_MAX_CAPTURES, StorageManager
 from src.system_monitor import SystemMonitor
 
 logger = logging.getLogger("main_window")
@@ -40,6 +40,7 @@ class MainWindow(QMainWindow):
     """
     _sig_detection_done = Signal(object, object)          # (DetectionResult, Optional[np.ndarray])
     _sig_snapshot_saved = Signal(str, int, int, str, str) # (filename, session_cnt, dir_cnt, time_str, tag)
+    _sig_captures_pruned = Signal(int)                    # (dir_cnt)
     _sig_sys_metrics_ready = Signal(object, int)          # (SystemMetricsSnapshot, captures_dir_count)
 
     def __init__(self, storage_manager: StorageManager):
@@ -48,8 +49,10 @@ class MainWindow(QMainWindow):
             QApplication.setStyle("Fusion")
         self.storage_manager = storage_manager
         self.config = self.storage_manager.load_config()
+        if not getattr(self.storage_manager, "_max_captures_explicit", False):
+            self.storage_manager.set_max_captures(self.config.get("max_captures", DEFAULT_MAX_CAPTURES))
 
-        self.setWindowTitle("System Weryfikacji Kodów Kreskowych — Luxonis OAK / USB WebCam")
+        self.setWindowTitle("Barcode Verification System — Luxonis OAK / USB WebCam")
         target_w, target_h = 1520, 920
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
@@ -83,7 +86,7 @@ class MainWindow(QMainWindow):
         self._last_decode_ms: float = 0.0
         self._current_fps: float = 0.0
         self._last_resolution_str: str = "-"
-        self._last_opc_status_str: str = "Inicjalizacja..."
+        self._last_opc_status_str: str = "Initializing..."
         self._camera_connected: bool = False
         self._camera_disconnected: bool = False
         self._is_detecting: bool = False
@@ -138,10 +141,13 @@ class MainWindow(QMainWindow):
         self._start_camera_worker(self._current_device_info)
         self._connect_signals()
 
-        # Odświeżenie początkowego stanu UI
+        # Initial UI refresh
         total_in_dir = self.storage_manager.get_total_files_in_dir()
         self._cached_captures_dir_count = total_in_dir
-        self.batch_panel.update_capture_status(0, total_in_dir, "-", "brak")
+        self.batch_panel.set_max_captures_hint(self.storage_manager.max_captures)
+        self.batch_panel.update_capture_status(
+            0, total_in_dir, "-", "none", max_captures=self.storage_manager.max_captures
+        )
         self.video_widget.set_photo_collection_status(self._auto_save_active, self._auto_save_mode, 0)
 
         self._apply_detection_interval(self.config.get("detection_interval_s", 1.0))
@@ -190,8 +196,8 @@ class MainWindow(QMainWindow):
             self.opc_server.captures_control_requested.connect(self._on_opc_captures_control)
             self.opc_server.start()
         else:
-            self._last_opc_status_str = "Wyłączony w konfiguracji"
-            self.batch_panel.update_opc_status(False, "Wyłączony w konfiguracji")
+            self._last_opc_status_str = "Disabled in config"
+            self.batch_panel.update_opc_status(False, "Disabled in config")
 
         self.sys_mon_timer.start()
         self._on_sys_monitor_tick()
@@ -272,6 +278,7 @@ class MainWindow(QMainWindow):
         initial_auto = self.config.get("auto_exposure", True)
         initial_usb_af = bool(self.config.get("usb_autofocus", True))
         initial_usb_focus = int(self.config.get("usb_focus", 0))
+        initial_usb_stream_mode = str(self.config.get("usb_stream_mode", "mjpg_15"))
 
         self.camera_worker = CameraWorker(
             device_info=device_info,
@@ -280,6 +287,7 @@ class MainWindow(QMainWindow):
             auto_exposure=initial_auto,
             usb_autofocus=initial_usb_af,
             usb_focus=initial_usb_focus,
+            usb_stream_mode=initial_usb_stream_mode,
             parent=None
         )
         self.camera_worker.set_preview_coalescing(True)
@@ -564,6 +572,7 @@ class MainWindow(QMainWindow):
             initial_auto_exp=self.config.get("auto_exposure", True),
             initial_usb_autofocus=bool(self.config.get("usb_autofocus", True)),
             initial_usb_focus=int(self.config.get("usb_focus", 0)),
+            initial_usb_stream_mode=str(self.config.get("usb_stream_mode", "mjpg_15")),
             initial_interval_s=self.config.get("detection_interval_s", 1.0),
             initial_roi=self.barcode_engine.roi_normalized
         )
@@ -571,7 +580,7 @@ class MainWindow(QMainWindow):
         left_splitter.addWidget(bottom_widget)
 
         target_w, target_h = self._initial_size
-        bottom_h = min(400, max(370, int(target_h * 0.46)))
+        bottom_h = min(430, max(380, int(target_h * 0.48)))
         video_h = max(250, target_h - bottom_h - 60)
         left_splitter.setStretchFactor(0, 3)
         left_splitter.setStretchFactor(1, 2)
@@ -579,7 +588,7 @@ class MainWindow(QMainWindow):
 
         left_layout.addWidget(left_splitter)
 
-        # Prawy panel: Partia, Live Log i Zrzuty
+        # Right panel: Batch, Live Log, and Captures
         self.batch_panel = BatchPanel(self.batch_manager)
         self.batch_panel.btn_autosave.setChecked(self._auto_save_active)
         self.batch_panel.set_autosave_mode(self._auto_save_mode)
@@ -598,23 +607,25 @@ class MainWindow(QMainWindow):
 
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
-        self.status_bar.showMessage(f"Inicjalizacja kamery: {self._current_device_info.name}...")
+        self.status_bar.showMessage(f"Initializing camera: {self._current_device_info.name}...")
 
     def _connect_signals(self) -> None:
-        # Sygnały wewnętrzne asynchronicznych zadań
+        # Internal async signals
         self._sig_detection_done.connect(self._on_detection_done)
         self._sig_snapshot_saved.connect(self._on_snapshot_saved_ui)
+        self._sig_captures_pruned.connect(self._on_captures_pruned_ui)
         self._sig_sys_metrics_ready.connect(self._on_sys_metrics_ready)
 
-        # Sygnały z podglądu wideo (zmiana ROI myszką oraz punktu Zoom 1:1)
+        # Video widget signals (mouse ROI and Zoom 1:1 target)
         self.video_widget.roi_changed.connect(self._on_roi_changed_from_video)
         self.video_widget.zoom_point_changed.connect(self._on_zoom_point_changed)
 
-        # Sygnały z panelu wyboru i sterowania kamerą
+        # Camera control signals
         self.camera_controls.camera_source_changed.connect(self._on_camera_source_changed)
         self.camera_controls.refresh_cameras_requested.connect(self._on_refresh_cameras)
         self.camera_controls.exposure_changed.connect(self._on_exposure_changed)
         self.camera_controls.usb_focus_changed.connect(self._on_usb_focus_changed)
+        self.camera_controls.usb_stream_mode_changed.connect(self._on_usb_stream_mode_changed)
         self.camera_controls.interval_changed.connect(self._on_interval_changed)
         self.camera_controls.trigger_detection_requested.connect(self._on_detection_tick)
         self.camera_controls.roi_inputs_changed.connect(self._on_roi_changed_from_inputs)
@@ -639,8 +650,8 @@ class MainWindow(QMainWindow):
         """Przełączenie aktywnego źródła wideo na inne urządzenie."""
         if self._current_device_info and self._current_device_info.device_id == device_info.device_id:
             return
-        logger.info("Żądanie przełączenia kamery na: %s (%s)", device_info.name, device_info.device_id)
-        self.status_bar.showMessage(f"Przełączanie na kamerę: {device_info.name}...", 3000)
+        logger.info("Switching camera source to: %s (%s)", device_info.name, device_info.device_id)
+        self.status_bar.showMessage(f"Switching to camera: {device_info.name}...", 3000)
         self._start_camera_worker(device_info)
         if self.opc_server:
             self.opc_server.update_camera(device_info.name)
@@ -648,22 +659,22 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_refresh_cameras(self) -> None:
-        """Ponowne wykrywanie podłączonych urządzeń wideo."""
-        logger.info("Odświeżanie listy podłączonych kamer...")
+        """Re-scans connected video devices."""
+        logger.info("Refreshing connected cameras list...")
         self.available_cameras = enumerate_cameras()
         cur_id = self._current_device_info.device_id if self._current_device_info else None
         self.camera_controls.set_camera_list(self.available_cameras, selected_id=cur_id)
-        self.status_bar.showMessage(f"Wykryto {len(self.available_cameras)} dostępnych urządzeń wideo.", 3000)
+        self.status_bar.showMessage(f"Detected {len(self.available_cameras)} video device(s).", 3000)
 
     # =========================================================================
-    # OBSŁUGA SERWERA OPC UA (IGNITION 8.3)
+    # OPC UA SERVER HANDLING (IGNITION 8.3)
     # =========================================================================
     @Slot(bool, str)
     def _on_opc_status_changed(self, running: bool, endpoint_or_err: str) -> None:
-        self._last_opc_status_str = f"Aktywny ({endpoint_or_err})" if running else endpoint_or_err
+        self._last_opc_status_str = f"Active ({endpoint_or_err})" if running else endpoint_or_err
         self.batch_panel.update_opc_status(running, endpoint_or_err)
         if running:
-            self.status_bar.showMessage(f"Serwer OPC UA aktywny dla Ignition ({endpoint_or_err})", 4000)
+            self.status_bar.showMessage(f"OPC UA server active for Ignition ({endpoint_or_err})", 4000)
             if self.opc_server and self._current_device_info:
                 self.opc_server.update_camera(self._current_device_info.name)
             self._sync_opc_batch_state()
@@ -671,17 +682,17 @@ class MainWindow(QMainWindow):
             self._sync_opc_captures_state()
             self._refresh_resource_monitor()
         else:
-            self.status_bar.showMessage(f"Serwer OPC UA: {endpoint_or_err}", 3000)
+            self.status_bar.showMessage(f"OPC UA server: {endpoint_or_err}", 3000)
 
     @Slot(str)
     def _on_opc_set_baseline(self, new_code: str) -> None:
-        """Odebranie polecenia ustawienia nowego kodu wzorcowego z Ignition."""
-        logger.info("Odebrano nowy kod wzorcowy z Ignition: %s", new_code)
+        """Applies a new baseline barcode requested from Ignition."""
+        logger.info("Received new baseline code from Ignition: %s", new_code)
         self.batch_manager.set_baseline(new_code)
         self.batch_panel.update_batch_display()
         self._sync_opc_batch_state()
         self._schedule_config_save(immediate=True)
-        self.status_bar.showMessage(f"Ignition ustawił nowy kod partii: {new_code}", 4000)
+        self.status_bar.showMessage(f"Ignition set new batch baseline: {new_code}", 4000)
 
     def _sync_opc_batch_state(self) -> None:
         """Synchronizacja aktualnego stanu partii do OPC UA."""
@@ -731,16 +742,16 @@ class MainWindow(QMainWindow):
             self.camera_worker.update_exposure(applied_us, iso_val, applied_auto)
         self._schedule_config_save(immediate=True)
         if applied_auto:
-            self.status_bar.showMessage("Ignition przełączył kamerę na Auto Exposure", 3500)
+            self.status_bar.showMessage("Ignition switched camera to Auto Exposure", 3500)
         else:
             self.status_bar.showMessage(
-                f"Ignition ustawił ekspozycję manualną: {applied_us / 1000.0:.3f} ms ({applied_us} µs)",
+                f"Ignition set manual exposure: {applied_us / 1000.0:.3f} ms ({applied_us} µs)",
                 3500,
             )
 
     @Slot(bool, bool)
     def _on_opc_captures_control(self, enabled: bool, detected_only: bool) -> None:
-        """Aplikuje z Ignition włączenie/wyłączenie zbierania zdjęć oraz warunek zapisu."""
+        """Applies image captures enable/mode changes sent from Ignition."""
         prev_active = self._auto_save_active
         self._auto_save_active = bool(enabled)
         self._auto_save_mode = "detection_only" if detected_only else "interval"
@@ -750,33 +761,34 @@ class MainWindow(QMainWindow):
         self._sync_opc_captures_state(saved_count=sess_cnt)
         self._schedule_config_save(immediate=True)
         if self._auto_save_active:
-            mode_desc = "tylko gdy wykryto kod" if self._auto_save_mode == "detection_only" else "każda skanowana klatka"
-            self.status_bar.showMessage(f"🔴 Ignition WŁĄCZYŁ Zbieranie Zdjęć ({mode_desc}).", 4000)
+            self._prune_captures_async_if_needed()
+            mode_desc = "only when barcode detected" if self._auto_save_mode == "detection_only" else "every scanned frame"
+            self.status_bar.showMessage(f"🔴 Ignition ENABLED Captures ({mode_desc}).", 4000)
             if not prev_active and self._latest_4k_frame is not None:
                 self._on_detection_tick()
         else:
-            self.status_bar.showMessage("⚪ Ignition WYŁĄCZYŁ Zbieranie Zdjęć.", 3500)
+            self.status_bar.showMessage("⚪ Ignition DISABLED Captures.", 3500)
 
     # =========================================================================
-    # PRZECHWYTYWANIE I WIDOK ZOOM 1:1
+    # CAPTURE & ZOOM 1:1 VIEW
     # =========================================================================
     def _determine_zoom_focus_px(self, frame_w: int, frame_h: int) -> Tuple[Optional[Tuple[int, int]], str]:
-        """Wyznacza punkt centralny dla podglądu Zoom 1:1."""
+        """Determines the center point for Zoom 1:1 view."""
         if self._manual_zoom_norm is not None:
             nx, ny = self._manual_zoom_norm
-            return (int(nx * frame_w), int(ny * frame_h)), "Cel ręczny"
+            return (int(nx * frame_w), int(ny * frame_h)), "Manual target"
 
         if self._latest_detection_result is not None:
             if self._latest_detection_result.barcodes:
                 b0 = self._latest_detection_result.barcodes[0]
                 x1, y1, x2, y2 = b0.rect_full
-                return ((x1 + x2) // 2, (y1 + y2) // 2), "Wykryty kod"
+                return ((x1 + x2) // 2, (y1 + y2) // 2), "Detected code"
             if self._latest_detection_result.candidates:
                 c0 = self._latest_detection_result.candidates[0]
                 x1, y1, x2, y2 = c0.rect_full
-                return ((x1 + x2) // 2, (y1 + y2) // 2), "Kandydat kodu"
+                return ((x1 + x2) // 2, (y1 + y2) // 2), "Barcode candidate"
 
-        return None, "Środek ROI"
+        return None, "ROI Center"
 
     @Slot(object, object)
     def _on_frame_ready(self, full_frame: np.ndarray, preview_frame: np.ndarray) -> None:
@@ -813,10 +825,10 @@ class MainWindow(QMainWindow):
     def _on_zoom_point_changed(self, norm_pt: Optional[Tuple[float, float]]) -> None:
         self._manual_zoom_norm = norm_pt
         if norm_pt is None:
-            self.status_bar.showMessage("Zoom 1:1: Przywrócono automatyczne śledzenie (kod / kandydat / środek ROI).", 3000)
+            self.status_bar.showMessage("Zoom 1:1: Restored automatic tracking (code / candidate / ROI center).", 3000)
         else:
             self.status_bar.showMessage(
-                f"Zoom 1:1: Ustawiono ręczny punkt obserwacji ({norm_pt[0]*100:.1f}%, {norm_pt[1]*100:.1f}%). Podwójny PPM resetuje.",
+                f"Zoom 1:1: Manual inspection target set ({norm_pt[0]*100:.1f}%, {norm_pt[1]*100:.1f}%). Double RMB resets.",
                 4000
             )
 
@@ -835,19 +847,19 @@ class MainWindow(QMainWindow):
                 self._current_device_info.name = name
             if self.opc_server and name:
                 self.opc_server.update_camera(name)
-            self.status_bar.showMessage(f"Aktywna kamera: {name} ({extra_info}, ID: {id_or_mxid})")
+            self.status_bar.showMessage(f"Active camera: {name} ({extra_info}, ID: {id_or_mxid})")
         else:
             self._latest_4k_frame = None
             self._latest_detection_result = None
             self._current_fps = 0.0
             self._last_resolution_str = "-"
             self.video_widget.clear_stream(
-                f"⚠ Brak sygnału z kamery: {name}\n({extra_info}) — automatyczne ponowne łączenie..."
+                f"⚠ No signal from camera: {name}\n({extra_info}) — auto-reconnecting..."
             )
             self.zoom_widget.update_zoom_frame(None)
             self.batch_panel.update_performance(0.0, self._last_decode_ms)
-            self.batch_panel.update_scanner_live_status("⏸ Kamera odłączona — wstrzymano skanowanie", "idle")
-            self.status_bar.showMessage(f"Brak sygnału z kamery: {name} ({extra_info})")
+            self.batch_panel.update_scanner_live_status("⏸ Camera disconnected — scanning paused", "idle")
+            self.status_bar.showMessage(f"No signal from camera: {name} ({extra_info})")
 
     @Slot(float)
     def _on_fps_updated(self, fps: float) -> None:
@@ -856,7 +868,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_camera_error(self, err: str) -> None:
-        self.status_bar.showMessage(f"Błąd kamery: {err}", 5000)
+        self.status_bar.showMessage(f"Camera error: {err}", 5000)
 
     @Slot(float, float, float, float)
     def _on_roi_changed_from_video(self, x1: float, y1: float, x2: float, y2: float) -> None:
@@ -864,7 +876,7 @@ class MainWindow(QMainWindow):
         self.camera_controls.update_roi_values(x1, y1, x2, y2)
         self._schedule_config_save(immediate=True)
         self.status_bar.showMessage(
-            f"Zaktualizowano ROI: [{x1*100:.1f}%, {y1*100:.1f}%] - [{x2*100:.1f}%, {y2*100:.1f}%]", 3000
+            f"Updated ROI: [{x1*100:.1f}%, {y1*100:.1f}%] - [{x2*100:.1f}%, {y2*100:.1f}%]", 3000
         )
 
     @Slot(float, float, float, float)
@@ -880,9 +892,9 @@ class MainWindow(QMainWindow):
         self._sync_opc_camera_settings()
         self._schedule_config_save(immediate=False)
         if auto_exp:
-            self.status_bar.showMessage("Przełączono kamerę na Auto Exposure (zalecane do pracy biurkowej)", 3000)
+            self.status_bar.showMessage("Switched camera to Auto Exposure (recommended for desk testing)", 3000)
         else:
-            self.status_bar.showMessage(f"Ustawiono ekspozycję manualną: {exposure_us} µs, ISO {iso}", 3000)
+            self.status_bar.showMessage(f"Set manual exposure: {exposure_us} µs, ISO/Gain {iso}", 3000)
 
     @Slot(bool, int)
     def _on_usb_focus_changed(self, autofocus: bool, focus_val: int) -> None:
@@ -890,9 +902,16 @@ class MainWindow(QMainWindow):
             self.camera_worker.update_usb_focus(autofocus, focus_val)
         self._schedule_config_save(immediate=False)
         if autofocus:
-            self.status_bar.showMessage("Przełączono kamerę USB na Auto Focus", 3000)
+            self.status_bar.showMessage("Switched USB camera to Auto Focus", 3000)
         else:
-            self.status_bar.showMessage(f"Zablokowano ostrość kamery USB (focus={focus_val})", 3000)
+            self.status_bar.showMessage(f"Locked USB camera focus (focus={focus_val})", 3000)
+
+    @Slot(str)
+    def _on_usb_stream_mode_changed(self, stream_mode: str) -> None:
+        if self.camera_worker:
+            self.camera_worker.update_usb_stream_mode(stream_mode)
+        self._schedule_config_save(immediate=True)
+        self.status_bar.showMessage(f"Switched USB stream mode to: {stream_mode}", 3000)
 
     @Slot(float)
     def _on_interval_changed(self, interval_s: float) -> None:
@@ -902,22 +921,24 @@ class MainWindow(QMainWindow):
     @Slot(float)
     def _apply_detection_interval(self, interval_s: float) -> None:
         self.video_widget.set_scanner_schedule_info(interval_s)
+        # Keep fallback budget responsive in 5 FPS (0.2s) mode so scans stay smooth
+        self.barcode_engine.set_max_fallback_ms(180.0 if 0.0 < interval_s <= 0.3 else 450.0)
         if interval_s <= 0.0:
             self.detect_timer.stop()
-            self.batch_panel.update_scanner_live_status("⏸ Skanowanie automatyczne wyłączone (tryb ręczny)", "idle")
-            self.status_bar.showMessage("Automatyczna detekcja wyłączona (tryb ręczny)", 3000)
+            self.batch_panel.update_scanner_live_status("⏸ Auto-scan disabled (manual mode)", "idle")
+            self.status_bar.showMessage("Auto-detection disabled (manual mode)", 3000)
         else:
             interval_ms = int(interval_s * 1000)
             self.detect_timer.start(interval_ms)
-            self.status_bar.showMessage(f"Interwał detekcji: co {interval_s:.1f} s", 3000)
+            self.status_bar.showMessage(f"Detection interval: every {interval_s:.1f} s", 3000)
 
     @Slot()
     def _on_detection_tick(self) -> None:
-        """Cykliczne lub ręczne uruchomienie analizy klatki w trwałej puli roboczej."""
+        """Periodic or manual trigger of sharpest-frame selection and barcode decoding."""
         if self._latest_4k_frame is None or self._is_detecting or self._detect_executor is None:
             return
 
-        # Krótki oddech po ciężkim skanie fallbackowym zapobiega 100% saturacji CPU/GIL przy szybkich interwałach
+        # Short cooldown only after unusually slow scans (> 200 ms) to prevent CPU/GIL saturation
         if (
             self.sender() is self.detect_timer
             and self._last_scan_was_heavy
@@ -926,29 +947,40 @@ class MainWindow(QMainWindow):
             return
 
         self._is_detecting = True
+        recent_frames: List[np.ndarray] = []
+        if self.camera_worker is not None:
+            recent_frames = self.camera_worker.get_recent_frames(max_age_s=0.25, max_count=4)
+        if not recent_frames:
+            recent_frames = [self._latest_4k_frame]
+
         if self._auto_save_active:
-            frame_copy: Optional[np.ndarray] = self._latest_4k_frame.copy()
+            best_frame, _, _ = self.barcode_engine.select_sharpest_frame(recent_frames)
+            chosen_full = best_frame if best_frame is not None else self._latest_4k_frame
+            frame_copy: Optional[np.ndarray] = chosen_full.copy()
             roi_payload: Optional[Tuple[np.ndarray, Tuple[int, int, int, int]]] = None
         else:
             frame_copy = None
-            roi_payload = self.barcode_engine.crop_roi(self._latest_4k_frame)
+            roi_crop, roi_bounds, _ = self.barcode_engine.select_sharpest_roi_crop(recent_frames)
+            if roi_crop is None:
+                roi_crop, roi_bounds = self.barcode_engine.crop_roi(self._latest_4k_frame)
+            roi_payload = (roi_crop, roi_bounds)
 
         self.video_widget.notify_scan_started()
-        self.batch_panel.update_scanner_live_status("⏳ Analiza klatki (dekonwolucja Wienera + zxing)...", "scanning")
+        self.batch_panel.update_scanner_live_status("⏳ Analyzing frame (Wiener deconvolution + zxing)...", "scanning")
 
         try:
             self._detect_executor.submit(self._worker_detect_and_verify, frame_copy, roi_payload)
         except Exception as e:
             self._is_detecting = False
             self.video_widget.notify_scan_finished(DetectionResult())
-            logger.error("Nie udało się zlecić analizy klatki: %s", e)
+            logger.error("Failed to submit frame analysis task: %s", e)
 
     def _worker_detect_and_verify(
         self,
         frame: Optional[np.ndarray],
         roi_payload: Optional[Tuple[np.ndarray, Tuple[int, int, int, int]]] = None,
     ) -> None:
-        """Wątek roboczy detekcji kodów kreskowych."""
+        """Barcode detection worker task."""
         try:
             if roi_payload is not None:
                 result = self.barcode_engine.detect_roi(roi_payload[0], roi_payload[1])
@@ -958,15 +990,15 @@ class MainWindow(QMainWindow):
                 result = DetectionResult()
             self._sig_detection_done.emit(result, frame)
         except Exception as e:
-            logger.error("Błąd podczas detekcji kodów: %s", e)
+            logger.error("Barcode detection error: %s", e)
             self._sig_detection_done.emit(DetectionResult(), frame)
 
     @Slot(object, object)
     def _on_detection_done(self, result: DetectionResult, analyzed_frame: Optional[np.ndarray]) -> None:
-        """Odbiór wyników detekcji w wątku głównym GUI."""
+        """Receives detection results in the main GUI thread."""
         self._is_detecting = False
         self._last_scan_finished_mono = time.monotonic()
-        self._last_scan_was_heavy = (result.duration_ms > 150.0)
+        self._last_scan_was_heavy = (result.duration_ms > 200.0)
         if self._camera_disconnected:
             return
         self._latest_detection_result = result
@@ -985,37 +1017,37 @@ class MainWindow(QMainWindow):
             if self.batch_manager.last_auto_switched_code:
                 switched = self.batch_manager.last_auto_switched_code
                 scan_msg = (
-                    f"🔄 Nowy kod bazowy (auto po {self.batch_manager.auto_switch_threshold}x): "
+                    f"🔄 New baseline (auto after {self.batch_manager.auto_switch_threshold}x): "
                     f"{switched} [{fmt_str}] ({result.duration_ms:.1f} ms)"
                 )
                 state_str = "found"
                 self.status_bar.showMessage(
-                    f"🔄 Automatycznie ustawiono nowy kod bazowy po {self.batch_manager.auto_switch_threshold} wykryciach: {switched}",
+                    f"🔄 Automatically locked new baseline after {self.batch_manager.auto_switch_threshold} detections: {switched}",
                     5000,
                 )
                 self._save_current_config()
             elif self.batch_manager.batch_change_alarm:
-                scan_msg = f"🚨 ALARM! Wykryto niezgodny kod: {txt_str} [{fmt_str}]"
+                scan_msg = f"🚨 ALARM! Mismatched code detected: {txt_str} [{fmt_str}]"
                 state_str = "candidate"
             elif is_match:
-                scan_msg = f"✓ Zgodny z partią: {txt_str} [{fmt_str}] ({result.duration_ms:.1f} ms)"
+                scan_msg = f"✓ Batch match: {txt_str} [{fmt_str}] ({result.duration_ms:.1f} ms)"
                 state_str = "found"
             else:
-                scan_msg = f"Wykryto kod: {txt_str} [{fmt_str}] ({result.duration_ms:.1f} ms)"
+                scan_msg = f"Detected code: {txt_str} [{fmt_str}] ({result.duration_ms:.1f} ms)"
                 state_str = "found"
         else:
             if result.candidates:
                 c0 = result.candidates[0]
                 hints = []
                 if c0.brightness < 55:
-                    hints.append(f"za ciemno: {c0.brightness:.0f}")
+                    hints.append(f"too dark: {c0.brightness:.0f}")
                 if c0.sharpness < 60:
-                    hints.append(f"ostrość: {c0.sharpness:.0f}")
+                    hints.append(f"sharpness: {c0.sharpness:.0f}")
                 hint_str = f" ({', '.join(hints)})" if hints else ""
-                scan_msg = f"🔍 Widoczna struktura paskowa, brak odczytu cyfr{hint_str}"
+                scan_msg = f"🔍 Stripe structure detected, digits unreadable{hint_str}"
                 state_str = "candidate"
             else:
-                scan_msg = f"Brak kodu w ROI ({result.duration_ms:.1f} ms)"
+                scan_msg = f"No barcode in ROI ({result.duration_ms:.1f} ms)"
                 state_str = "idle"
 
         self.batch_panel.update_batch_display()
@@ -1104,12 +1136,50 @@ class MainWindow(QMainWindow):
     @Slot(str, int, int, str, str)
     def _on_snapshot_saved_ui(self, filename: str, sess_cnt: int, dir_cnt: int, time_str: str, tag: str) -> None:
         self._cached_captures_dir_count = dir_cnt
-        self.batch_panel.update_capture_status(sess_cnt, dir_cnt, time_str, filename)
+        self.batch_panel.update_capture_status(
+            sess_cnt, dir_cnt, time_str, filename, max_captures=self.storage_manager.max_captures
+        )
         self.video_widget.notify_snapshot_saved(filename, sess_cnt, tag)
         self._sync_opc_captures_state(saved_count=sess_cnt, total_files=dir_cnt)
 
-        mode_str = "Ręczny" if tag == "manual" else ("Cykliczny" if tag == "interval" else "Detekcja")
-        self.status_bar.showMessage(f"💾 [{mode_str}] Zapisano zdjęcie #{sess_cnt}: {filename}", 4000)
+        mode_str = "Manual" if tag == "manual" else ("Interval" if tag == "interval" else "Detected")
+        self.status_bar.showMessage(f"💾 [{mode_str}] Saved snapshot #{sess_cnt}: {filename}", 4000)
+
+    def _prune_captures_async_if_needed(self) -> None:
+        """Trims pre-existing captures above max_captures in the background when captures mode is enabled."""
+        if (
+            self._snapshot_executor is None
+            or self.storage_manager.max_captures <= 0
+            or self._cached_captures_dir_count <= self.storage_manager.max_captures
+        ):
+            return
+
+        def _prune_worker():
+            try:
+                removed = self.storage_manager.prune_excess_captures()
+                if removed > 0:
+                    dir_cnt = self.storage_manager.get_total_files_in_dir()
+                    self._sig_captures_pruned.emit(dir_cnt)
+            except Exception as e:
+                logger.debug("Background captures rotation failed: %s", e)
+
+        try:
+            self._snapshot_executor.submit(_prune_worker)
+        except Exception:
+            pass
+
+    @Slot(int)
+    def _on_captures_pruned_ui(self, dir_cnt: int) -> None:
+        self._cached_captures_dir_count = dir_cnt
+        sess_cnt = self.storage_manager.session_saved_count
+        self.batch_panel.update_capture_status(
+            sess_cnt,
+            dir_cnt,
+            self.storage_manager.last_saved_time,
+            self.storage_manager.last_saved_name,
+            max_captures=self.storage_manager.max_captures,
+        )
+        self._sync_opc_captures_state(saved_count=sess_cnt, total_files=dir_cnt)
 
     @Slot()
     def _on_reset_baseline(self) -> None:
@@ -1117,7 +1187,7 @@ class MainWindow(QMainWindow):
         self.batch_panel.update_batch_display()
         self._sync_opc_batch_state()
         self._schedule_config_save(immediate=True)
-        self.status_bar.showMessage("Zresetowano wzorzec partii. Auto-Lock oczekuje na kolejny odczytany kod.", 4000)
+        self.status_bar.showMessage("Baseline reset. Auto-Lock is waiting for the next decoded barcode.", 4000)
 
     @Slot()
     def _on_accept_baseline(self) -> None:
@@ -1125,25 +1195,25 @@ class MainWindow(QMainWindow):
         self.batch_panel.update_batch_display()
         self._sync_opc_batch_state()
         self._schedule_config_save(immediate=True)
-        self.status_bar.showMessage(f"Ustawiono nowy kod wzorcowy partii: {self.batch_manager.baseline_code}", 4000)
+        self.status_bar.showMessage(f"New batch baseline set: {self.batch_manager.baseline_code}", 4000)
 
     @Slot()
     def _on_clear_alarm(self) -> None:
         self.batch_manager.clear_alarm()
         self.batch_panel.update_batch_display()
         self._sync_opc_batch_state()
-        self.status_bar.showMessage("Wyciszono alarm zmiany litografii.", 3000)
+        self.status_bar.showMessage("Lithography change alarm silenced.", 3000)
 
     @Slot()
     def _on_clear_log(self) -> None:
-        """Natychmiastowe wyczyszczenie tabeli historii odczytów (Live Log)."""
+        """Immediately clears the Live Log table history."""
         self.batch_manager.clear_history()
         self.batch_panel.update_batch_display()
-        self.status_bar.showMessage("Wyczyszczono historię Live Log.", 3000)
+        self.status_bar.showMessage("Cleared Live Log history.", 3000)
 
     @Slot()
     def _on_open_system_monitor(self) -> None:
-        """Otwiera lub przywołuje okno monitora zasobów systemowych (CPU, RAM, wątki)."""
+        """Opens or raises the System Resource Monitor window."""
         if self.resource_monitor_window is None:
             self.resource_monitor_window = ResourceMonitorWindow(parent=None)
             self.resource_monitor_window.refresh_requested.connect(self._refresh_resource_monitor)
@@ -1158,7 +1228,7 @@ class MainWindow(QMainWindow):
             diag = self.opc_server.get_diagnostics()
             opc_status = (
                 f"{opc_status} | HB: {diag['heartbeat']}, "
-                f"klienci: {diag['clients']}, subskrypcje: {diag['subscriptions']}"
+                f"clients: {diag['clients']}, subscriptions: {diag['subscriptions']}"
             )
         return {
             "camera_name": self._current_device_info.name if self._current_device_info else "-",
@@ -1237,9 +1307,9 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_manual_snapshot(self) -> None:
-        """Natychmiastowe ręczne zapisanie zdjęcia i ROI na dysk."""
+        """Immediately saves a full frame + ROI snapshot to disk."""
         if self._latest_4k_frame is None:
-            QMessageBox.warning(self, "Brak klatki", "Kamera nie dostarczyła jeszcze żadnej klatki do zapisu.")
+            QMessageBox.warning(self, "No Frame", "The camera has not delivered a frame to save yet.")
             return
 
         roi_crop, _ = self.barcode_engine.crop_roi(self._latest_4k_frame)
@@ -1253,12 +1323,13 @@ class MainWindow(QMainWindow):
         self._sync_opc_captures_state(saved_count=sess_cnt)
         self._schedule_config_save(immediate=True)
         if active:
-            mode_desc = "każda skanowana klatka" if self._auto_save_mode == "interval" else "tylko przy wykryciu kodu"
-            self.status_bar.showMessage(f"🔴 WŁĄCZONO Tryb Zbierania Zdjęć ({mode_desc}).", 4000)
+            self._prune_captures_async_if_needed()
+            mode_desc = "every scanned frame" if self._auto_save_mode == "interval" else "only on barcode detection"
+            self.status_bar.showMessage(f"🔴 Captures Mode ENABLED ({mode_desc}).", 4000)
             if self._latest_4k_frame is not None:
                 self._on_detection_tick()
         else:
-            self.status_bar.showMessage("⚪ WYŁĄCZONO Tryb Zbierania Zdjęć.", 3000)
+            self.status_bar.showMessage("⚪ Captures Mode DISABLED.", 3000)
 
     @Slot(str)
     def _on_auto_save_mode_changed(self, mode: str) -> None:
@@ -1267,14 +1338,14 @@ class MainWindow(QMainWindow):
         self.video_widget.set_photo_collection_status(self._auto_save_active, self._auto_save_mode, sess_cnt)
         self._sync_opc_captures_state(saved_count=sess_cnt)
         self._schedule_config_save(immediate=True)
-        mode_desc = "każda skanowana klatka (co interwał)" if mode == "interval" else "tylko gdy wykryto kod"
-        self.status_bar.showMessage(f"Zmieniono warunek auto-zapisu: {mode_desc}", 3000)
+        mode_desc = "every scanned frame (interval)" if mode == "interval" else "only when barcode detected"
+        self.status_bar.showMessage(f"Changed auto-save condition: {mode_desc}", 3000)
 
     @Slot(int)
     def _on_threshold_changed(self, threshold: int) -> None:
         self.batch_manager.confirmation_threshold = threshold
         self._schedule_config_save(immediate=False)
-        self.status_bar.showMessage(f"Próg potwierdzeń zmiany litografii: {threshold}", 3000)
+        self.status_bar.showMessage(f"Lithography change alarm threshold: {threshold}", 3000)
 
     @Slot(int)
     def _on_auto_switch_threshold_changed(self, threshold: int) -> None:
@@ -1282,10 +1353,10 @@ class MainWindow(QMainWindow):
         self.batch_panel.update_batch_display()
         self._schedule_config_save(immediate=False)
         if threshold <= 0:
-            self.status_bar.showMessage("Automatyczna zmiana kodu bazowego wyłączona.", 3000)
+            self.status_bar.showMessage("Automatic baseline switch disabled.", 3000)
         else:
             self.status_bar.showMessage(
-                f"Automatyczna zmiana kodu bazowego po {threshold} kolejnych identycznych odczytach.", 3500
+                f"Auto-switch baseline after {threshold} consecutive identical detections.", 3500
             )
 
     def _schedule_config_save(self, immediate: bool = False) -> None:
@@ -1306,6 +1377,7 @@ class MainWindow(QMainWindow):
         auto_exp = bool(self.camera_controls.auto_exp)
         usb_autofocus = bool(self.camera_controls.usb_autofocus)
         usb_focus = int(self.camera_controls.usb_focus)
+        usb_stream_mode = str(self.camera_controls.usb_stream_mode)
 
         cfg_to_save = {
             "camera_device_id": self._current_device_info.device_id if self._current_device_info else "",
@@ -1317,11 +1389,13 @@ class MainWindow(QMainWindow):
             "auto_exposure": auto_exp,
             "usb_autofocus": usb_autofocus,
             "usb_focus": usb_focus,
+            "usb_stream_mode": usb_stream_mode,
             "detection_interval_s": self.camera_controls.interval_s,
             "confirmation_threshold": self.batch_manager.confirmation_threshold,
             "auto_switch_threshold": self.batch_manager.auto_switch_threshold,
             "auto_save_on_detection": self._auto_save_active,
             "auto_save_mode": self._auto_save_mode,
+            "max_captures": int(self.storage_manager.max_captures),
             "baseline_code": self.batch_manager.baseline_code,
             "opc_ua_enabled": self.opc_enabled,
             "opc_ua_host": self.opc_host,

@@ -53,13 +53,13 @@ def main() -> None:
         except Exception:
             pass
 
-    logger.info("Inicjalizacja aplikacji Luxonis OAK-1 / USB Barcode Verifier...")
+    logger.info("Starting Luxonis OAK-1 / USB Barcode Verifier...")
 
-    # Uruchomienie aplikacji Qt
+    # Start Qt application
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setApplicationName("Luxonis OAK-1 Barcode Verifier")
-    app.setOrganizationName("Luxonis Production Vision")
+    app.setApplicationName("Barcode Verifier")
+    app.setOrganizationName("CanLine Vision")
 
     captures_dir = os.environ.get("CAPTURES_DIR", "captures")
     config_path = os.environ.get("CONFIG_PATH", "config.json")
@@ -77,7 +77,7 @@ def main() -> None:
 
     # Czyste zamykanie przy SIGINT / SIGTERM (np. docker stop) z zapisem config.json
     def _handle_exit_signal(signum, _frame):
-        logger.info("Odebrano sygnał zakończenia (%s) — zamykanie aplikacji...", signum)
+        logger.info("Received exit signal (%s) — shutting down...", signum)
         QTimer.singleShot(0, window.close)
 
     for sig_name in ("SIGINT", "SIGTERM"):
@@ -85,12 +85,12 @@ def main() -> None:
         if sig is not None:
             signal.signal(sig, _handle_exit_signal)
 
-    # Krótki impuls do pętli Pythona, aby obsługa sygnałów POSIX/Win działała podczas app.exec()
+    # Short tick so Python handles POSIX/Win signals while app.exec() runs
     signal_pump = QTimer()
     signal_pump.start(250)
     signal_pump.timeout.connect(lambda: None)
 
-    logger.info("Główne okno aplikacji wyświetlone. Oczekiwanie na interakcję...")
+    logger.info("Main application window displayed. Waiting for interaction...")
     sys.exit(app.exec())
 
 

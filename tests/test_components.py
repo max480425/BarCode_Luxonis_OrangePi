@@ -208,10 +208,114 @@ def test_barcode_candidate_prioritizes_stripes_over_text_and_respects_budget():
     print(f"[OK] Priorytet pasków kodu nad napisem i limit czasu fallbacku zaliczone ({elapsed_ms:.1f} ms).")
 
 
+def test_sharpest_frame_selection_and_1080p_small_barcode():
+    """Verifies raw sharpness picking (sharp > blurred > empty) and small 1080p barcode decoding."""
+    import time
+
+    engine = BarcodeEngine(roi_normalized=(0.15, 0.2, 0.85, 0.85), max_fallback_ms=300.0)
+
+    # 1. Empty dark conveyor belt frame (must score lowest and decode fast without heavy fallback)
+    empty_frame = np.full((1080, 1920, 3), 38, dtype=np.uint8)
+    rng = np.random.default_rng(42)
+    empty_noisy = np.clip(empty_frame.astype(np.int16) + rng.integers(-2, 3, empty_frame.shape), 0, 255).astype(np.uint8)
+
+    bc = zxingcpp.create_barcode("5901234567893", zxingcpp.BarcodeFormat.EAN13)
+    bc_img = np.array(bc.to_image(), dtype=np.uint8)
+    if bc_img.ndim == 2:
+        bc_img = cv2.cvtColor(bc_img, cv2.COLOR_GRAY2BGR)
+    small_sharp = cv2.resize(bc_img, (140, 52), interpolation=cv2.INTER_AREA)
+    label_sharp = cv2.copyMakeBorder(small_sharp, 14, 14, 20, 20, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+    small_slightly_blurred = cv2.GaussianBlur(label_sharp, (3, 3), 0.8)
+    small_heavily_blurred = cv2.GaussianBlur(label_sharp, (9, 9), 2.5)
+
+    lh, lw = label_sharp.shape[:2]
+    sharp_frame = empty_frame.copy()
+    sharp_frame[500:500 + lh, 900:900 + lw] = small_slightly_blurred
+
+    blur_frame = empty_frame.copy()
+    blur_frame[500:500 + lh, 900:900 + lw] = small_heavily_blurred
+
+    s_empty = engine.compute_raw_sharpness(empty_noisy[216:918, 288:1632])
+    s_blur = engine.compute_raw_sharpness(blur_frame[216:918, 288:1632])
+    s_sharp = engine.compute_raw_sharpness(sharp_frame[216:918, 288:1632])
+    assert s_sharp > s_blur > s_empty, f"Expected sharp ({s_sharp:.2f}) > blur ({s_blur:.2f}) > empty ({s_empty:.2f})"
+
+    best_roi, bounds, best_score = engine.select_sharpest_roi_crop([empty_noisy, blur_frame, sharp_frame])
+    assert best_roi is not None
+    assert best_score == s_sharp
+
+    res = engine.detect_roi(best_roi, bounds)
+    assert [b.text for b in res.barcodes] == ["5901234567893"], f"Expected 5901234567893, got {res.barcodes}"
+
+    # Pure empty frame should skip heavy fallback quickly
+    t0 = time.perf_counter()
+    res_empty = engine.detect(empty_frame)
+    empty_ms = (time.perf_counter() - t0) * 1000.0
+    assert not res_empty.barcodes
+    assert empty_ms < 60.0, f"Empty ROI took too long: {empty_ms:.1f} ms"
+    print(f"[OK] Lucky imaging selection & 1080p small code decode OK (empty={empty_ms:.1f} ms, sharp={s_sharp:.1f} > blur={s_blur:.1f} > empty={s_empty:.1f}).")
+
+
+def test_storage_manager_max_captures_ring_buffer():
+    """Weryfikuje domyślny limit 2000 zdjęć oraz nadpisywanie najstarszych par (_full + _roi) po przekroczeniu limitu."""
+    import os
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tp = Path(tmp)
+
+        # 1. Domyślny limit to 2000 i widnieje w domyślnej konfiguracji
+        default_storage = StorageManager(output_dir=tp / "default_cap", config_path=tp / "default_cfg.json")
+        assert default_storage.max_captures == 2000
+        assert default_storage.load_config()["max_captures"] == 2000
+
+        # 2. Rotacja pierścieniowa przy limicie 5 zdjęć
+        cap_dir = tp / "ring_cap"
+        storage = StorageManager(output_dir=cap_dir, config_path=tp / "ring_cfg.json", max_captures=5)
+        unrelated = cap_dir / "notes.txt"
+        unrelated.write_text("keep me", encoding="utf-8")
+
+        dummy_frame = np.zeros((48, 64, 3), dtype=np.uint8)
+        dummy_roi = np.zeros((24, 32, 3), dtype=np.uint8)
+
+        saved_fulls = []
+        # Test też przekroczenia n999 -> n1000 w ramach tej samej sekundy/ms
+        storage._seq_counter = 996
+        for i in range(8):
+            f_path, r_path = storage.save_snapshot(dummy_frame, dummy_roi, exposure_us=500 + i, iso=100, tag="interval")
+            assert f_path.exists()
+            assert r_path is not None and r_path.exists()
+            saved_fulls.append(f_path.name)
+
+        remaining_fulls = sorted(p.name for p in cap_dir.glob("*_full.png"))
+        remaining_rois = sorted(p.name for p in cap_dir.glob("*_roi.png"))
+        assert len(remaining_fulls) == 5, f"Oczekiwano 5 plików _full.png, jest {len(remaining_fulls)}"
+        assert len(remaining_rois) == 5, f"Oczekiwano 5 par _roi.png, jest {len(remaining_rois)}"
+        assert storage.get_total_files_in_dir() == 5
+        assert storage.session_saved_count == 8
+        assert set(remaining_fulls) == set(saved_fulls[-5:]), f"Pozostały złe pliki: {remaining_fulls} vs {saved_fulls[-5:]}"
+        assert unrelated.exists(), "Plik niezwiązany ze snapshotami nie powinien zostać usunięty"
+
+        # 3. Jawne starsze mtime (os.utime) decyduje o kolejności usuwania + przycięcie nadmiarowych zrzutów przy włączeniu
+        extra_old = cap_dir / "snap_20261201_000001_000_n001_exp100us_iso100_interval_full.png"
+        extra_old_roi = cap_dir / "snap_20261201_000001_000_n001_exp100us_iso100_interval_roi.png"
+        extra_old.write_bytes(b"old")
+        extra_old_roi.write_bytes(b"oldroi")
+        os.utime(extra_old, (1_700_000_000, 1_700_000_000))
+        removed = storage.prune_excess_captures()
+        assert removed == 1
+        assert not extra_old.exists() and not extra_old_roi.exists()
+        assert storage.get_total_files_in_dir() == 5
+
+    print("[OK] StorageManager poprawnie pilnuje limitu zdjęć (domyślnie 2000) i nadpisuje najstarsze pary.")
+
+
 if __name__ == "__main__":
     test_barcode_engine_and_zxing_decoding()
     test_batch_manager_logic()
     test_storage_manager(Path("./temp_test_captures"))
     test_barcode_candidate_prioritizes_stripes_over_text_and_respects_budget()
+    test_sharpest_frame_selection_and_1080p_small_barcode()
+    test_storage_manager_max_captures_ring_buffer()
     shutil.rmtree("./temp_test_captures", ignore_errors=True)
     print("\n=== WSZYSTKIE TESTY ZAKOŃCZONE SUKCESEM! ===")

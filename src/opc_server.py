@@ -221,15 +221,15 @@ class OpcUaServerThread(QThread):
             self._loop.run_until_complete(self._run_server())
         except Exception as e:
             had_error = True
-            logger.error("Błąd krytyczny serwera OPC UA: %s", e)
-            self.status_changed.emit(False, f"Błąd: {str(e)}")
+            logger.error("OPC UA server critical error: %s", e)
+            self.status_changed.emit(False, f"Error: {str(e)}")
         finally:
             self._ready = False
             self._clear_node_refs()
             self._cleanup_loop()
             self._running = False
             if not had_error:
-                self.status_changed.emit(False, "Serwer zatrzymany")
+                self.status_changed.emit(False, "Server stopped")
 
     async def _init_and_start_server(self) -> Server:
         """Konfiguruje strukturę węzłów OPC UA i uruchamia serwer na skonfigurowanym endpointcie."""
@@ -261,7 +261,7 @@ class OpcUaServerThread(QThread):
         self._node_total_scans = await obj_scanner.add_variable(idx, "TotalScans", 0, ua.VariantType.UInt32)
         self._node_matched_count = await obj_scanner.add_variable(idx, "MatchedCount", 0, ua.VariantType.UInt32)
         self._node_mismatched_count = await obj_scanner.add_variable(idx, "MismatchedCount", 0, ua.VariantType.UInt32)
-        self._node_camera = await obj_scanner.add_variable(idx, "ActiveCamera", "Inicjalizacja...", ua.VariantType.String)
+        self._node_camera = await obj_scanner.add_variable(idx, "ActiveCamera", "Initializing...", ua.VariantType.String)
         self._node_trigger = await obj_scanner.add_variable(idx, "NewScanTrigger", 0, ua.VariantType.UInt32)
         self._node_heartbeat = await obj_scanner.add_variable(idx, "Heartbeat", 0, ua.VariantType.UInt32)
         self._node_timestamp = await obj_scanner.add_variable(idx, "LastScanTimestamp", "-", ua.VariantType.String)
@@ -358,7 +358,7 @@ class OpcUaServerThread(QThread):
                         self._bind_retry_interval_s,
                     )
                     last_bind_err = probe_err
-                self.status_changed.emit(False, f"Oczekiwanie na {self.host}:{self.port}...")
+                self.status_changed.emit(False, f"Waiting for {self.host}:{self.port}...")
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=self._bind_retry_interval_s)
                 except asyncio.TimeoutError:
@@ -392,7 +392,7 @@ class OpcUaServerThread(QThread):
                         self._bind_retry_interval_s,
                     )
                     last_bind_err = err_str
-                self.status_changed.emit(False, f"Oczekiwanie na {self.host}:{self.port}...")
+                self.status_changed.emit(False, f"Waiting for {self.host}:{self.port}...")
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=self._bind_retry_interval_s)
                 except asyncio.TimeoutError:

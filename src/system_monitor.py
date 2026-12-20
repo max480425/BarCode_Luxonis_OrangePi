@@ -64,21 +64,23 @@ class SystemMetricsSnapshot:
 
 
 def _describe_thread_role(name: str, is_main: bool) -> str:
-    """Zwraca czytelną rolę wątku na podstawie jego nazwy."""
+    """Returns a human-readable thread role based on its name."""
     if is_main or name == "MainThread":
-        return "Wątek główny GUI (PySide6 / renderowanie)"
+        return "Main GUI thread (PySide6 / rendering)"
     low = name.lower()
     if "cameraworker" in low:
-        return "Akwizycja strumienia wideo z kamery"
+        return "Camera video stream acquisition"
     if "opcuaserver" in low:
-        return "Serwer OPC UA (asyncio dla SCADA/Ignition)"
+        return "OPC UA server (asyncio for SCADA/Ignition)"
     if "barcodeworker" in low:
-        return "Dekodowanie kodów (zxing-cpp / FFT)"
+        return "Barcode decoding (zxing-cpp / FFT)"
     if "snapshotsave" in low:
-        return "Asynchroniczny zapis obrazów PNG"
+        return "Asynchronous PNG image saving"
+    if "sysmonitor" in low:
+        return "Background system telemetry collection"
     if name.startswith("Dummy-"):
-        return "Wątek uruchomiony przez warstwę natywną (Qt/C++)"
-    return "Wątek roboczy Python"
+        return "Native runtime thread (Qt/C++)"
+    return "Python worker thread"
 
 
 class SystemMonitor:
@@ -439,7 +441,7 @@ class SystemMonitor:
             is_main = thr is main_thr
             ident = thr.ident or 0
             native_id = getattr(thr, "native_id", None)
-            kind = "Główny" if is_main else ("Daemon" if thr.daemon else "Non-daemon")
+            kind = "Main" if is_main else ("Daemon" if thr.daemon else "Non-daemon")
             infos.append(
                 ThreadInfo(
                     name=thr.name,
@@ -474,7 +476,7 @@ class SystemMonitor:
                     )
                     seen_names.add(worker_name)
 
-        infos.sort(key=lambda t: (0 if t.kind == "Główny" else (1 if t.kind == "QThread" else 2), t.name))
+        infos.sort(key=lambda t: (0 if t.kind == "Main" else (1 if t.kind == "QThread" else 2), t.name))
         return infos
 
     def collect(self, extra_workers: Optional[Sequence[Tuple[str, Any]]] = None) -> SystemMetricsSnapshot:
